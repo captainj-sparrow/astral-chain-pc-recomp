@@ -61,7 +61,7 @@ before calling build_game.py and passes --skip-ui-catalogs to its internal build
 Profile-guided optimisation and ThinLTO, generated code only (the runtime keeps its flags). --pgo-generate DIR builds
 a game that writes a .profraw into DIR when it exits (plat_exit calls the profile runtime's writer: _exit,
 ExitProcess and TerminateProcess skip the atexit one); tools/pgo_profile.py merges them into tools/data/pgo/<version>.proftext.xz. --pgo-use PROFILE compiles
-with a profile, --lto thin compiles to bitcode and lets lld optimise across the chunks and do the codegen, with
+with a profile, --lto thin compiles to bitcode and lets the linker optimise across the chunks and do the codegen, with
 --lto-jobs threads and a cache in <out>/thinlto-cache. --release-opt is both, with the version's profile when there
 is one: what the installer builds, on Linux and on Windows (llvm-mingw). The profile's hash is a compile flag
 (-DAC_PGO_PROFILE), so a new profile recompiles every chunk even when its file keeps an old mtime, as a release
@@ -851,7 +851,7 @@ def clang_major():
 def pgo_profile(arg, version, out):
     """The indexed profile -fprofile-use reads, for --pgo-use arg; None for auto without a profile of this version.
     A text profile (.proftext, .proftext.xz: what the repository keeps) becomes out/pgo-<version>.profdata through the
-    llvm-profdata beside clang, redone when the text is newer."""
+    llvm-profdata for the selected compiler, redone when the text is newer."""
     if arg == 'auto':
         found = [p for p in (PGO_DIR / f'{version}.profdata', PGO_DIR / f'{version}.proftext.xz') if p.is_file()]
         if not found:
@@ -867,9 +867,16 @@ def pgo_profile(arg, version, out):
     if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime:
         return dst
     suffix = '.exe' if WIN else ''
-    tool = next((p for p in (CLANG.parent / f'llvm-profdata{suffix}', on_path('llvm-profdata')) if p.is_file()), None)
+    tool = None
+    if MAC and CLANG == Path('/usr/bin/clang'):
+        # The system clang is an Xcode shim, and the matching llvm-profdata is in the selected toolchain.
+        result = subprocess.run(['xcrun', '--find', 'llvm-profdata'], capture_output=True, text=True)
+        if result.returncode == 0:
+            tool = Path(result.stdout.strip())
     if not tool:
-        sys.exit(f'{src} is a text profile and no llvm-profdata was found beside {CLANG} or on PATH to convert it')
+        tool = next((p for p in (CLANG.parent / f'llvm-profdata{suffix}', on_path('llvm-profdata')) if p.is_file()), None)
+    if not tool:
+        sys.exit(f'{src} is a text profile and no llvm-profdata was found for {CLANG} to convert it')
     text = out / f'pgo-{version}.proftext'
     out.mkdir(parents=True, exist_ok=True)
     text.write_bytes(lzma.decompress(src.read_bytes()) if src.suffix == '.xz' else src.read_bytes())
@@ -944,10 +951,10 @@ def main():
                     help='with --pgo-generate: atomic counters (exact on many threads, slower)')
     ap.add_argument('--pgo-use', metavar='PROFILE',
                     help='optimise the generated code with this profile: an indexed .profdata (llvm-profdata merge), '
-                         'a .proftext or .proftext.xz (converted with the llvm-profdata beside clang), or auto: '
+                         'a .proftext or .proftext.xz (converted with llvm-profdata), or auto: '
                          f'{PGO_DIR.relative_to(ROOT).as_posix()}/<version>.profdata or .proftext.xz, none if '
                          'neither exists')
-    ap.add_argument('--lto', choices=('thin',), help='ThinLTO across the generated chunks (lld does the codegen)')
+    ap.add_argument('--lto', choices=('thin',), help='ThinLTO across the generated chunks')
     ap.add_argument('--lto-jobs', type=int, help='ThinLTO backend threads at link (default: the compile jobs)')
     ap.add_argument('--release-opt', action='store_true',
                     help='what the installer builds with: --lto thin --pgo-use auto')
@@ -1048,10 +1055,17 @@ def main():
         GEN_DEPS.append(profile)
         print(f'build_game: profile-guided: {below_root(profile)}')
     if args.lto:
-        # The backend's optimisation level and threads go to lld; its cache keeps relinks after a small change short
+        # Keep the backend cache between links. ld64 and lld use different flags for the same settings.
         GEN_FLAGS.append(f'-flto={args.lto}')
-        LINK_FLAGS.extend([f'-flto={args.lto}', '-O2', f'-Wl,--thinlto-jobs={args.lto_jobs or jobs}',
-                           '-Xlinker', f'"--thinlto-cache-dir={(out / "thinlto-cache").as_posix()}"'])
+        LINK_FLAGS.extend([f'-flto={args.lto}', '-O2'])
+        lto_jobs = args.lto_jobs or jobs
+        cache = out / 'thinlto-cache'
+        if MAC:
+            LINK_FLAGS.extend([f'-Wl,-mllvm,-threads={lto_jobs}', '-Xlinker', '-cache_path_lto',
+                               '-Xlinker', cmd_arg(cache.as_posix())])
+        else:
+            LINK_FLAGS.extend([f'-Wl,--thinlto-jobs={lto_jobs}', '-Xlinker',
+                               f'"--thinlto-cache-dir={cache.as_posix()}"'])
     missing = [n for n in names if n not in hashes]
     if missing:
         sys.exit(f'{expected}: no exefs_sha256 for {missing}')
