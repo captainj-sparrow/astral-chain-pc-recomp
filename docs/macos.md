@@ -57,6 +57,32 @@ combat session in checkpoint 5 remain unverified.
 use. Where IPv6 to GitHub stalls, Python waits a long time on each address; fetch
 over IPv4 (for example `curl -4`) or resolve IPv4 only for that run.
 
+## Public launcher disk image
+
+Open **Astral Chain Launcher.dmg**, copy **Astral Chain Launcher.app** to Applications,
+and open it. First launch asks for your base NSP or XCI (1.0.0), update NSP (1.0.1),
+console keys file, and a destination with 30 GiB free. The launcher verifies and
+extracts your files, compiles the game and prepares shaders locally. Later launches
+open the installed game. Installation progress and errors are in
+`Astral Chain Local/setup.log` at the selected destination.
+
+The image bundles the setup tools and their dependencies. The local compiler comes
+from Apple's Command Line Tools. This build targets Apple Silicon with macOS 27.2
+or later and uses an ad-hoc signature.
+
+To reproduce the image, run these commands in the packaging checkout. The tools
+root is the developer checkout with the native translator, hactool, Python 3.12
+toolchain, Python packages, VMA and the pinned AMD FidelityFX headers.
+
+```sh
+python3 tools/make_launcher_macos.py --tools-root "$TOOLS_ROOT" --out "build/launcher-release/Astral Chain Launcher.app"
+hdiutil create -fs HFS+ -format UDZO -volname "Astral Chain Launcher" -srcfolder build/launcher-release "build/Astral Chain Launcher.dmg"
+hdiutil verify "build/Astral Chain Launcher.dmg"
+```
+
+Keep the image source directory dedicated to the public launcher. The personal
+app described below contains the owner's extracted game and belongs outside it.
+
 ## Packaging a personal macOS app
 
 Start with a verified 1.0.1 extraction, the native shader translator and the

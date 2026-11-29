@@ -28,7 +28,7 @@ def minimum_macos(binary):
     return tuple(map(int, version[1].split('.')))
 
 
-def bundle_libraries(runtime, programs, driver):
+def bundle_libraries(runtime, programs, driver, *libraries):
     """Walk the Mach-O dependencies and point every non-system load at its bundled copy."""
     pending = list(programs)
     copied = {}
@@ -43,7 +43,8 @@ def bundle_libraries(runtime, programs, driver):
             pending.append(runtime / name)
         return name
 
-    include(driver)
+    for source in (driver, *libraries):
+        include(source)
     while pending:
         binary = pending.pop()
         listing = subprocess.check_output(['otool', '-arch', 'arm64', '-L', binary], text=True)
