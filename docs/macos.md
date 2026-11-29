@@ -389,3 +389,77 @@ for `--pgo-use`. Enable both with `--release-opt`. [LLVM ThinLTO linker options]
 One `--release-opt` run with polling hit 60.0 fps and used 25.06 CPU ms per game frame. Apple clang discarded the
 profile counts for 662 functions with control-flow hash mismatches. The first link took 33.6 s versus 0.1 s for
 the ordinary build, and the executable grew from 42.9 to 51.0 MiB.
+
+### GPU utilization in comparable ports
+
+- **nxnative** submits work to Metal at pass boundaries, normally after 64 draws. It reports a Breath of the Wild
+  scene falling from 60 to 30 fps with growing submission sizes because the GPU waited for the last parts to be
+  encoded. It also defers inline uniform updates when later draws can read a safe snapshot, removing about 246
+  render-pass breaks per frame in Metroid Dread. This branch already splits between passes. Its motorway trace
+  shows about one uniform-update barrier per submission, so the same pass-break optimization has much less room
+  here. [Submission sizing](https://github.com/seedds/nxnative/blob/main/docs/agents/04-graphics.md),
+  [Uniform-update measurements](https://github.com/seedds/nxnative/blob/main/docs/development.md)
+- **MacNativeGames** uses native Metal 4. In a Tears of the Kingdom shrine, it removed repeated attachment stores
+  for decals by specializing fragment shaders to read the same pixel from tile memory. Ordinary texture samples
+  still take the memory path. On our MoltenVK device the existing Vulkan attachment-feedback-loop path is unavailable.
+  A local-read variant would require proving the same-pixel access in translated shaders and testing the relevant
+  device features. The motorway counters show about one new pass on the previous pass's targets per submission and
+  fewer than one feedback restart, so a scene with heavier attachment feedback would be a better test.
+  [MacNativeGames graphics notes](https://github.com/ly05010419/MacNativeGames/blob/main/docs/how-it-works.md#decals-that-read-the-g-buffer-they-blend-into),
+  [Apple's Metal porting sample](https://github.com/apple/game-porting-toolkit/blob/main/samples/StartingAGamePortWithMetal/08%20-%20MetalRendering/README.md)
+- **TotK Recomp** keeps passes open across certain guest barriers and preserves them across uniform updates when
+  the dependencies allow. It reports up to 3.6% shorter frames from the uniform-update change in scenes with many
+  updates. Our renderer already elides or narrows some pass-start barriers and folds some clears into their passes.
+  In three motorway samples, 138 of about 140 pass ends per submission were attributed to render-target changes,
+  and about 19 whole-target clears remained standalone. An attachment lifetime analysis could identify where
+  those clears can become load operations or stores can be omitted without changing later reads.
+  [TotK Recomp settings](https://github.com/valentderah/totk-pc-recomp/blob/main/docs/settings.md),
+  [TotK Recomp release measurements](https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.3.12)
+- **AC-Recomp** reports that warming decoded textures and pipelines improves hitches. Its faster Windows chase
+  runs also combined resident resources, narrower write-back, frame overlap and smaller submissions. The combined
+  settings stayed opt-in after a longer run hit the memory guard. Our macOS branch uses native ASTC, and shader
+  and pipeline caches were already warm during these tests. Its shadow buffers accounted for about 4 GiB of
+  allocations, with roughly 0.11 MiB uploaded and 0.01 MiB written back per motorway frame in this sample. Reducing
+  the footprint could matter on lower-memory Macs, but these copy volumes give little reason to expect a large
+  steady-state frame-rate gain here. [AC-Recomp's measurements](https://github.com/swaymun/AC-Recomp/blob/main/docs/ASTRAL_WINDOWS_PERF.md)
+
+KosmicKrisp is another candidate for the Vulkan renderer on macOS 26 or later. The inspected Mesa revision lists
+attachment feedback and local reads, which are relevant to the tile-memory experiments. Two compatibility checks
+come first. The renderer currently requires `geometryShader` on non-portability drivers, and that feature is
+absent from the inspected Mesa table. The branch also uses `VK_EXT_metal_objects` to export MetalFX textures,
+queues and shared events. Mesa lists `VK_EXT_external_memory_metal`, which has a different interop interface.
+[Khronos platform guidance](https://www.khronos.org/blog/from-portability-to-conformance-a-new-chapter-for-layered-vulkan-on-apple),
+[KosmicKrisp extension table](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/e060f20717a311059ba2ccc34cd52516c1c8865d/src/kosmickrisp/vulkan/kk_physical_device.c)
+
+### Replay submission sizes on the M6
+
+All runs used the same executable at revision `42922c1` with the same 63 to 83 world-second window as above.
+The test kept the scene at 1920x1080 and used MetalFX Performance to upscale to a 3840x2160 FIFO window.
+It changed the replay's optional pass-boundary splits through `AC_SPLIT_DRAWS` and `AC_SPLIT_US`. The separate
+splits required by MetalFX still ran. `AC_TRACE=perf,present` logged the timings and the generation of an extra
+picture per game frame.
+
+| Replay splits and MetalFX interpolation | Parts/submission | Game fps | Timed Vulkan GPU ms/game frame |
+|---|---:|---:|---:|
+| Default, 64 draws / 1000 µs, 2x, two runs | 2.01 | 35.12, 35.27 | 12.93, 12.88 |
+| Earlier, 32 draws / 250 µs, 2x | 4.63 | 35.38 | 12.75 |
+| Optional splits disabled, `AC_SPLIT_DRAWS=0`, 2x | 1.00 | 35.41 | 12.81 |
+| Default splits, interpolation off | 2.01 | 59.94 | 11.83 |
+
+Earlier splits more than doubled the reported parts per submission while frame rate moved by less than 1% across
+all four runs. The first default run saw another game process during shutdown. Its measured window ended about
+five seconds before that process started. The Vulkan timer covers the replay's timestamped commands, and
+MetalFX reports interpolation separately. Keeping the upscaler and disabling interpolation reduced the render
+thread's average fence wait from about 25 ms to 4.31 ms per game frame. The frame-generation preparation pass
+and interpolator together took about 9.9 ms per generated frame in the default runs.
+
+macOS `metalperftrace` corroborated the presentation cost over a 19-second window from each of the last two runs.
+With interpolation, the `CAMetalLayer` reported 70.4 pictures/s and a 13.11 ms average next-drawable wait.
+With interpolation off, it reported 59.9 pictures/s and a 0.25 ms average wait. These are per-drawable figures.
+Both runs got three swapchain images. The game's fence-wait counter measures a different interval. The live
+Instruments Metal System Trace stalled on save, so the aggregate measurements identify drawable waits while
+individual queue dependencies remain unmeasured. The 4K result makes swapchain image availability and pacing
+across both pictures in `gfx_present.c` worth measuring first. For the game render passes, trace attachment
+lifetimes to find stores and standalone clears that can be eliminated safely.
+[Apple's Metal performance traces](https://developer.apple.com/videos/play/wwdc2026/388/),
+[Apple's drawable pool guidance](https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work)
