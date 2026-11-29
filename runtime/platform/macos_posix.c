@@ -233,13 +233,29 @@ void plat_file_close(PlatFile *f) {
 }
 
 // The kernel's write into the buffer fails on a read-only page instead of faulting (EFAULT), and the write watch keeps
-// clean watched pages read-only (macos_mem.c): a read into guest memory opens and marks its pages first.
+// clean watched pages read-only (macos_mem.c). Opening them first is only an optimization: a concurrent reset can
+// re-arm them during pread. On EFAULT into logically read-write guest memory, read a bounded chunk into host memory
+// and copy it with CPU stores, whose protection faults the watch handles. Retrying pread into the same buffer would
+// race again. Real inaccessible/read-only destinations still return -2.
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     plat_mem_will_write((uint64_t)(uintptr_t)buf, n);
     ssize_t k;
     do k = pread(fd_of(f), buf, n, (off_t)off);
     while (k < 0 && errno == EINTR);
-    return k >= 0 ? k : errno == EFAULT ? -2 : -1;
+    if (k >= 0) return k;
+    if (errno != EFAULT) return -1;
+    uint64_t addr = (uint64_t)(uintptr_t)buf, limit = 1ull << 39;
+    if (!n || addr >= limit || n > limit - addr) return -2;
+    for (uint64_t a = addr, end; a < addr + n; a = end)
+        if (plat_mem_state(a, addr + n, &end) != PLAT_PROT_RW) return -2;
+    uint32_t chunk = n < (64u << 10) ? n : (64u << 10);
+    void *stage = malloc(chunk);
+    if (!stage) return -1;
+    do k = pread(fd_of(f), stage, chunk, (off_t)off);
+    while (k < 0 && errno == EINTR);
+    if (k > 0) memcpy(buf, stage, (size_t)k);
+    free(stage);
+    return k >= 0 ? k : -1;
 }
 
 // The creation time is the file's birth time, as on Windows.
