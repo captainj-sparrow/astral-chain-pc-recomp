@@ -82,7 +82,7 @@ static id<MTLTexture> export_texture(VkImage img) {
 }
 
 static int create_export_image(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
-                               VkImage *out_img, VmaAllocation *out_mem, id<MTLTexture> *out_tex) {
+                               VkImage *out_img, VmaAllocation *out_mem, id<MTLTexture> __strong *out_tex) {
     const VkCtx *c = vk_ctx();
     VkExportMetalObjectCreateInfoEXT em = {};
     em.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;

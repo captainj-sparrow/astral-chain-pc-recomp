@@ -10,13 +10,14 @@
 #include <windows.h>
 #endif
 
-#ifdef __APPLE__
-#include <vulkan/vulkan_metal.h>
-#endif
-
 #include "cfg.h"
 #include "host.h"
 #include "vk.h"
+
+#ifdef __APPLE__
+#include <vulkan/vulkan_metal.h>   // needs the Vulkan types vk.h's vulkan.h defines
+#endif
+
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_dlssg.h"
