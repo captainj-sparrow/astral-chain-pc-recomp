@@ -27,7 +27,21 @@ def copy(src, dst):
     shutil.copy2(src, dst)
 
 
-def build(app, dev):
+def sign_resources(resources, signing_args):
+    # Dependencies are ordinary Mach-O files here, including Python extension modules.
+    magics = {bytes.fromhex(value) for value in (
+        'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe',
+        'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
+    for path in sorted(resources.rglob('*')):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open('rb') as stream:
+            if stream.read(4) not in magics:
+                continue
+        subprocess.run(['codesign', *signing_args, path], check=True)
+
+
+def build(app, dev, identity=None):
     resources = app / 'Contents/Resources'
     source = resources / 'source'
     # Only version-controlled runtime, lifter and catalog sources. No working-tree build products.
@@ -115,6 +129,10 @@ def build(app, dev):
     subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-fobjc-arc',
                     '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations', ROOT / 'tools/macos/public_launcher.m',
                     '-framework', 'AppKit', '-o', exe], check=True)
+    signing_args = ['--force', '--sign', identity or '-']
+    if identity:
+        signing_args.extend(['--options', 'runtime', '--timestamp'])
+        sign_resources(resources, signing_args)
     digest = hashlib.sha256()
     for file in sorted(resources.rglob('*')):
         if file.is_file():
@@ -129,7 +147,7 @@ def build(app, dev):
                  CFBundleShortVersionString=(ROOT / 'VERSION').read_text().strip(),
                  LSMinimumSystemVersion='.'.join(map(str, minimum)), NSHighResolutionCapable=True)
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
-    subprocess.run(['codesign', '--force', '--sign', '-', app], check=True)
+    subprocess.run(['codesign', *signing_args, app], check=True)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)
 
 
@@ -137,6 +155,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tools-root', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--identity', help='Developer ID Application signing identity for distribution')
     args = parser.parse_args()
     out = args.out.resolve()
     if out.suffix != '.app' or out.exists():
@@ -144,7 +163,7 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as td:
         app = Path(td) / out.name
-        build(app, args.tools_root.resolve())
+        build(app, args.tools_root.resolve(), args.identity)
         app.rename(out)
 
 
