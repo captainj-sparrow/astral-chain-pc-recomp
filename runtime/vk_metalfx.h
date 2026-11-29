@@ -25,6 +25,9 @@ typedef struct {
 } MetalFxEval;
 
 #ifdef __APPLE__
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,6 +42,13 @@ int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e);
 void vk_metalfx_sweep(void);       // vk_dlaa_frame: frees retired scalers whose GPU work has completed
 void vk_metalfx_trim(void);        // vk_dlaa_frame: retires all cached scalers after MetalFX has been idle
 void vk_metalfx_release(void);     // vk_dlaa_release, the device idle: frees everything
+#ifdef __OBJC__
+// For MetalFX frame interpolation (vk_mfxfg.mm): the Metal device and MoltenVK's MTLCommandQueue exported at
+// vk_metalfx_init (nil where it could not), and an image's MTLTexture (nil: not exportable).
+id<MTLDevice> vk_metalfx_device(void);
+id<MTLCommandQueue> vk_metalfx_queue(void);
+id<MTLTexture> vk_metalfx_texture(VkImage img);
+#endif
 
 #ifdef __cplusplus
 }

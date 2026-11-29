@@ -598,7 +598,13 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   0.19 %; the pass costs about 0.3 ms. Tried and left out: deciding per 8x8 block over 16 reads before the pixels (the
   right vector for 62 % of the pixels of the still blocks the game's vectors got wrong instead of 57 %, a second pass),
   and the still test alone, without the optical flow's vectors (1.74 % of those pixels left around the bike in a side
-  view of another run). The present keeps 8 blits in flight with frame generation, so the in-game menu's ImGui back end
+  view of another run). The third method, on a Mac, is Apple's MetalFX frame interpolation (`vk_mfxfg.mm`,
+  `frame_generation_method = metalfx`; automatic takes it before FSR 3): `MTLFXFrameInterpolator` on MoltenVK's
+  Metal queue between the two halves of the blit's command buffer (`vk_present_split`, ordered by a timeline semaphore
+  exported as an `MTLSharedEvent`), from inputs one pass of ours writes (`shaders/mfxfg_prep.comp`: the HUD-less
+  pictures, the HUD where the two pictures differ, the depth as R32F, and the game's vectors checked against the two
+  pictures as above, with fractions of the vector standing in for the optical flow MetalFX does not offer).
+  Measurements are in `docs/macos.md`. The present keeps 8 blits in flight with frame generation, so the in-game menu's ImGui back end
   rotates its vertex buffers over 9 (with 4 it resized a buffer a blit still read). Every change of what frame
   generation does is logged once (`dlssg: frame generation ...`: running at which multiplier with which method, or
   paused by a movie, a frame without the upscaler, the game's last frame shown again, the display's refresh, or off and

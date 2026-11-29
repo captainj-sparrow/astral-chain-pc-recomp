@@ -1,6 +1,6 @@
 // Frame generation (vk_dlssg.c, AC_FRAME_GENERATION = off, auto, 2x, 3x, 4x; AC_FRAME_GENERATION_METHOD = auto, dlss,
-// fsr3): frames made between the game's own, by NVIDIA DLSS Frame Generation (NGX) or AMD FSR 3 frame generation
-// (vk_ffxfg.c), from the frame's picture with its HUD, the HUD-less scene, the scene depth and the temporal upscaler's
+// fsr3, metalfx): frames made between the game's own, by NVIDIA DLSS Frame Generation (NGX), AMD FSR 3 frame generation
+// (vk_ffxfg.c) or Apple MetalFX frame interpolation (vk_mfxfg.mm), from the frame's picture with its HUD, the HUD-less scene, the scene depth and the temporal upscaler's
 // motion vectors, presented by the present thread between the game's presents.
 #pragma once
 #include "vk.h"
@@ -63,8 +63,8 @@ void vk_dlssg_release(void);          // vk_dlaa_release, the device idle, befor
 // here (no NVIDIA GPU or driver with it, its library missing, or it failed), 3 waits for a temporal upscaler.
 const char *vk_dlssg_running(void);
 int vk_dlssg_choice_state(void);
-int vk_dlssg_max_multiplier(void);    // 2 .. 6 for the method in use (NGX's MultiFrameCountMax, FSR 3 2); 0 none
-// The methods for the menu: 1 DLSS, 2 FSR 3. Whether one runs here (offered, not failed), and the one in use (0 none).
+int vk_dlssg_max_multiplier(void);    // 2 .. 6 for the method in use (NGX's MultiFrameCountMax, FSR 3 and MetalFX 2); 0 none
+// The methods for the menu: 1 DLSS, 2 FSR 3, 3 MetalFX. Whether one runs here (offered, not failed), and the one in use (0 none).
 int vk_dlssg_method_offered(int m);
 int vk_dlssg_method_in_use(void);
 

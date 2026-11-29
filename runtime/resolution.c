@@ -336,6 +336,11 @@ static int upscaler_at_start(void) {
     const char *up = cfg_upscaling();
     // fsr4: FSR 4, or FSR 3 in its place where it cannot run (vk_dlaa.c pick)
     if (!strcmp(up, "fsr3") || !strcmp(up, "auto") || !strcmp(up, "fsr4")) return 1;
+#ifdef __APPLE__
+    // MetalFX is built into macOS; vk_metalfx_init and supportsDevice confirm it once the device exists, and
+    // vk_dlaa_upscaler_ok falls back to FSR 3 if it cannot run.
+    if (!strcmp(up, "metalfx")) return 1;
+#endif
 #ifdef _WIN32
     if (!strcmp(up, "dlss")) return beside_exe("nvngx_dlss.dll");
     if (!strcmp(up, "xess")) return beside_exe("libxess.dll");
