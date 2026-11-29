@@ -271,14 +271,14 @@ int plat_thread_priority_get(void) {
          : q == QOS_CLASS_USER_INTERACTIVE ? PLAT_PRIO_HIGHEST : PLAT_PRIO_NORMAL;
 }
 
-// ---- CPU performance. Darwin's scheduler chooses cores and frequencies from the QoS classes; nothing here needs or
-// can take a privilege. What remains of linux.c's measures is the wait polling (cond_spin), which keeps a core awake
-// across the short gaps between bursts of work instead of a trip through the scheduler.
+// ---- CPU performance. Darwin's scheduler uses the game's thread QoS classes to choose cores and frequencies.
+// Mode 2 (AC_CPU_BOOST=1) also polls condition variables across short gaps between bursts of work.
 
 static uint64_t spin_cap_ns;   // the longest poll of a wait; 0: every wait sleeps at once
 
 void plat_cpu_boost(int mode, uint64_t spin_ns, char *out, size_t cap) {
-    __atomic_store_n(&spin_cap_ns, mode ? spin_ns : 0, __ATOMIC_RELAXED);
+    if (mode != 2) spin_ns = 0;
+    __atomic_store_n(&spin_cap_ns, spin_ns, __ATOMIC_RELAXED);
     if (!mode) snprintf(out, cap, "performance hints off");
     else snprintf(out, cap, "Darwin QoS classes for the game's threads; waits %s", spin_ns ? "poll before they sleep"
                                                                                            : "sleep at once");

@@ -348,3 +348,44 @@ about twenty runs back to back, so only rows from the same batch are compared ab
 Not tested: HDR output (the 10-bit HDR10 pictures are created as `RGB10A2Unorm` textures
 for MetalFX).
 
+## Apple Silicon performance investigation
+
+The port inherited condition-variable polling intended for Linux frequency governors. On the M6, the motorway
+CPU sample showed threads spending time in `cond_spin` and `sched_yield`. macOS now uses its thread QoS classes
+with immediate condition-variable waits in `cpu_boost = auto`. `cpu_boost = 1` retains polling for A/B runs.
+
+The tests used game version 1.0.1, macOS 27.2.1, MoltenVK 1.4.2 and a 240 Hz display. Each run started with an
+empty profile, replayed the same inputs and used warmed shader and pipeline caches. The 1080p comparison used
+native rendering, FIFO, a 60 fps cap and frame generation off. Compare the motorway from 63 to 83 seconds of
+world time. Process CPU time was sampled with `ps -o time=` at frame log boundaries within 65 to 83 seconds, then
+divided by the number of game frames elapsed.
+
+| 1080p, two runs per setting | Process CPU ms/game frame | Game fps | Longest frame (ms) |
+|---|---:|---:|---:|
+| With polling | 25.75, 25.92 | 60.0, 60.0 | 19.12, 19.33 |
+| Immediate waits | 14.77, 14.18 | 60.0, 60.0 | 18.79, 18.85 |
+
+Immediate waits used 44% less process CPU time per game frame on average in this scene. The branch build with
+`cpu_boost = auto` reproduced the result at 14.49 CPU ms per game frame and 60.0 fps.
+
+```sh
+python tools/run_game.py build/v101 --fresh --script tools/input/new_game.txt \
+    --seconds 85 --quiet --tag wait-auto --env AC_TRACE=perf --env AC_CPU_BOOST=auto \
+    --env AC_FPS=60 --env AC_VK_PRESENT=fifo --env AC_FULLSCREEN=0 \
+    --env AC_WINDOW_SIZE=1920x1080 --env AC_OUTPUT_RES=1920x1080 \
+    --env AC_UPSCALING=off --env AC_FRAME_GENERATION=off
+```
+
+Repeat with `--tag wait-poll` and `--env AC_CPU_BOOST=1` to measure polling on the same build.
+
+One 4K comparison on the branch build used MetalFX upscaling from 1920x1080 and MetalFX 2x frame generation.
+Process CPU time fell from 28.93 to 14.63 ms per game frame. Game fps was 35.43 with polling and 35.48 with
+immediate waits. The last MetalFX timing window in each run reported about 9.9 ms of GPU time per generated
+frame, including input preparation.
+
+The build also supports `--lto thin` with Apple's linker and finds the selected Xcode toolchain's `llvm-profdata`
+for `--pgo-use`. Enable both with `--release-opt`. [LLVM ThinLTO linker options](https://clang.llvm.org/docs/ThinLTO.html)
+
+One `--release-opt` run with polling hit 60.0 fps and used 25.06 CPU ms per game frame. Apple clang discarded the
+profile counts for 662 functions with control-flow hash mismatches. The first link took 33.6 s versus 0.1 s for
+the ordinary build, and the executable grew from 42.9 to 51.0 MiB.

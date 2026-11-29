@@ -37,6 +37,7 @@
 # "powersave", ondemand), lets waiting threads poll up to 1 ms before they sleep so their cores stay awake.
 # 1 = poll whatever the governor, 0 = all of it off (lower CPU use and power; lower and uneven frame rate where the
 # cores then stay at a low frequency). Off by default on the Steam Deck, whose CPU and GPU share one power limit.
+# macOS: auto uses the thread QoS classes and sleeps between bursts of work. Set 1 to also enable wait polling.
 # cpu_boost = auto
 # The game's memset, memmove, memcmp, strlen, strcmp and strncmp run as host code (0 = as the game's own code).
 # host_libc = 1
