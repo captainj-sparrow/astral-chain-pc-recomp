@@ -60,6 +60,7 @@ int main(void) {
         if (p.apiVersion >= VK_API_VERSION_1_3) { *tail = &f13; tail = &f13.pNext; }
         if (has(ep, ne, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) *tail = &clip;
         vkGetPhysicalDeviceFeatures2(devices[i], &f);
+        int portability = has(ep, ne, "VK_KHR_portability_subset");
         free(ep);
 #define FEATURE(obj, name) missing += check(#name, obj.name)
         FEATURE(f12, timelineSemaphore);
@@ -70,7 +71,10 @@ int main(void) {
         FEATURE(f.features, shaderInt64);
         FEATURE(f.features, samplerAnisotropy);
         FEATURE(f.features, independentBlend);
-        FEATURE(f.features, geometryShader);
+        if (portability && !f.features.geometryShader)
+            printf("  %-48s optional on portability devices\n", "geometryShader");
+        else
+            FEATURE(f.features, geometryShader);
         FEATURE(f.features, textureCompressionBC);
 #undef FEATURE
         printf("  Current runtime requirements missing: %d\n", missing);
