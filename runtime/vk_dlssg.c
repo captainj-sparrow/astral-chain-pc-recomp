@@ -41,15 +41,13 @@
 // pictures are HDR (DLSSG.ColorBuffersHDR) and writes its frames in the same format, and the present sends them and the
 // game's frame to the swapchain without encoding them again (vk_dlssg_encoded).
 //
-// Three methods make the frames between (frame_generation_method = auto, dlss, fsr3, metalfx): NVIDIA DLSS Frame
-// Generation through NGX (vk_dlaa.c vk_ngx_fg_*: one to five frames, RTX 40 or newer), AMD FSR 3.1.4 frame generation,
-// AMD's optical flow and frame interpolation passes run by our own host (vk_ffxfg.c: one frame, 2x, on any GPU with the
-// subgroup operations and formats it needs), or on a Mac Apple's MetalFX frame interpolation (vk_mfxfg.mm:
-// MTLFXFrameInterpolator, one frame, 2x, macOS 26 or newer), which runs on MoltenVK's Metal queue between the two halves
-// of the blit's command buffer (vk_present_split). Automatic takes DLSS where NGX offers it, then MetalFX, then FSR 3; a
-// method that fails turns off for the run, and automatic then goes on with the next. Everything around them is shared:
-// the inputs, the HUD-less picture, the HDR10 encode before them, the pacing, the overlay. FSR 3 and MetalFX make their
-// own scene change detection, so the scene change hold below is NGX's alone.
+// Two methods make the frames between (frame_generation_method = auto, dlss, fsr3): NVIDIA DLSS Frame Generation
+// through NGX (vk_dlaa.c vk_ngx_fg_*: one to five frames, RTX 40 or newer), or AMD FSR 3.1.4 frame generation, AMD's
+// optical flow and frame interpolation passes run by our own host (vk_ffxfg.c: one frame, 2x, on any GPU with the
+// subgroup operations and formats it needs). Automatic takes DLSS where NGX offers it and FSR 3 elsewhere; a method that
+// fails turns off for the run, and automatic then goes on with the other. Everything around them is shared: the inputs,
+// the HUD-less picture, the HDR10 encode before them, the pacing, the overlay. FSR 3 makes its own scene change detection
+// (its optical flow), so the scene change hold below is NGX's alone.
 //
 // Every change of what frame generation does is logged once (vk_dlssg_begin, log_state): the setting and the method in
 // use, running and at which multiplier, or why not (off, not offered here, a full-screen movie, no temporal upscaler
@@ -71,7 +69,6 @@
 #include "host.h"
 #include "vk_dlaa.h"
 #include "vk_ffxfg.h"
-#include "vk_mfxfg.h"
 #include "platform/platform.h"
 
 #define MAX_GEN 5   // generated frames per game frame: NGX's MultiFrameCountMax on the RTX 50 series
@@ -83,9 +80,8 @@
 
 typedef struct { VkImage img; VmaAllocation mem; VkImageView view; } Img;
 
-enum { M_NONE, M_DLSS, M_FSR, M_MFX, M_N };   // the method making the frames between
-static const char *const METHOD_NAME[] = {"none", "NVIDIA DLSS Frame Generation", "AMD FSR 3 frame generation",
-                                          "Apple MetalFX frame interpolation"};
+enum { M_NONE, M_DLSS, M_FSR };   // the method making the frames between
+static const char *const METHOD_NAME[] = {"none", "NVIDIA DLSS Frame Generation", "AMD FSR 3 frame generation"};
 
 static struct {
     // replay thread
@@ -120,7 +116,7 @@ static struct {
     uint32_t pw, ph;
     uint64_t period_ns;       // this job's frame period (FSR 3's time step)
     // any thread
-    volatile int32_t failed[M_N];   // per method: off for the run (image creation, the method failing again and again)
+    volatile int32_t failed[3];   // per method: off for the run (image creation, the method failing again and again)
     volatile int32_t shown;   // the multiplier last shown, 0 none
     uint64_t shown_ns;        // when (plat_now_ns)
 } G = {.fmt_ok = -1};
@@ -142,9 +138,7 @@ static int parse_setting(const char *v) {   // 0 off, 1 auto, else the multiplie
     if (!strcmp(v, "auto")) return 1;
     return v[0] >= '2' && v[0] <= '6' && v[1] == 'x' && !v[2] ? v[0] - '0' : 0;
 }
-static int parse_method(const char *v) {
-    return !strcmp(v, "dlss") ? M_DLSS : !strcmp(v, "fsr3") ? M_FSR : !strcmp(v, "metalfx") ? M_MFX : M_NONE;
-}
+static int parse_method(const char *v) { return !strcmp(v, "dlss") ? M_DLSS : !strcmp(v, "fsr3") ? M_FSR : M_NONE; }
 
 static int setting(void) {
     static uint64_t cache;
@@ -159,49 +153,42 @@ static int method_ok(int m) {
     unsigned max;
     if (plat_cas32(&G.failed[m], 0, 0)) return 0;
     if (m == M_DLSS) return vk_ngx_fg_caps(&max) && max;
-    if (m == M_MFX) return vk_mfxfg_supported() && !vk_mfxfg_failed();
     return m == M_FSR && vk_ffxfg_supported() && !vk_ffxfg_failed();
 }
 
-// The method frame generation uses now: the one asked for where it can run, automatic DLSS, then MetalFX, then FSR 3
+// The method frame generation uses now: the one asked for where it can run, automatic DLSS before FSR 3
 static int method(void) {
     int want = method_setting();
     if (want) return method_ok(want) ? want : M_NONE;
-    return method_ok(M_DLSS) ? M_DLSS : method_ok(M_MFX) ? M_MFX : method_ok(M_FSR) ? M_FSR : M_NONE;
+    return method_ok(M_DLSS) ? M_DLSS : method_ok(M_FSR) ? M_FSR : M_NONE;
 }
 
 static int max_of(int m) {
     unsigned max = 0;
-    if (m == M_FSR || m == M_MFX) return 2;   // FSR 3.1.4 and MetalFX make one frame between two
+    if (m == M_FSR) return 2;   // FSR 3.1.4 makes one frame between two
     if (m != M_DLSS || !vk_ngx_fg_caps(&max) || !max) return 0;
     return max >= MAX_GEN ? MAX_GEN + 1 : (int)max + 1;
 }
 
 int vk_dlssg_max_multiplier(void) { return max_of(method()); }
 
-int vk_dlssg_method_offered(int m) { return m > M_NONE && m < M_N && method_ok(m); }
+int vk_dlssg_method_offered(int m) { return m >= M_DLSS && m <= M_FSR && method_ok(m); }
 int vk_dlssg_method_in_use(void) { return method(); }
 
 void vk_dlssg_init(void) {
     int s = setting();
     if (!s) return;
 #ifdef _WIN32
-    const char *nv = "an NVIDIA RTX 40 or newer GPU, a recent driver and nvngx_dlssg.dll 310.4.0 or newer next to "
-                     "astralchain.exe", *mfx = "";
-#elif defined(__APPLE__)
-    const char *nv = "NVIDIA GPUs only";
-    const char *mfx = vk_mfxfg_supported() ? ", Apple MetalFX frame interpolation 2x"
-                                           : ", Apple MetalFX frame interpolation not offered (vk_mfxfg.mm logged why)";
+    const char *model = "nvngx_dlssg.dll 310.4.0 or newer next to astralchain.exe";
 #else
-    const char *nv = "an NVIDIA RTX 40 or newer GPU, a recent driver and libnvidia-ngx-dlssg.so.<version> next to "
-                     "astralchain", *mfx = "";
+    const char *model = "libnvidia-ngx-dlssg.so.<version> next to astralchain";
 #endif
     int dlss = max_of(M_DLSS), fsr = vk_ffxfg_supported(), m = method();
     rt_log("dlssg: frame generation %s, method %s; here NVIDIA DLSS Frame Generation %s%s%s, AMD FSR 3 frame generation "
-           "%s%s; %s%s", cfg_value("AC_FRAME_GENERATION"), cfg_value("AC_FRAME_GENERATION_METHOD"),
-           dlss ? "up to " : "not offered (",
-           dlss ? (dlss == 2 ? "2x" : dlss == 3 ? "3x" : dlss == 4 ? "4x" : dlss == 5 ? "5x" : "6x") : nv,
-           dlss ? "" : ")", fsr ? "2x" : "not offered (vk_ffxfg.c logged why)", mfx,
+           "%s; %s%s", cfg_value("AC_FRAME_GENERATION"), cfg_value("AC_FRAME_GENERATION_METHOD"),
+           dlss ? "up to " : "not offered (an NVIDIA RTX 40 or newer GPU, a recent driver and ",
+           dlss ? (dlss == 2 ? "2x" : dlss == 3 ? "3x" : dlss == 4 ? "4x" : dlss == 5 ? "5x" : "6x") : model,
+           dlss ? "" : ")", fsr ? "2x" : "not offered (vk_ffxfg.c logged why)",
            m ? "using " : "frame generation off: no method runs here", m ? METHOD_NAME[m] : "");
     if (!m) vk_lowlat_fg_unavailable();
     rt_log("dlssg: it needs a temporal upscaler running (upscaling)");
@@ -272,11 +259,9 @@ static void img_free(Img *i) {
     memset(i, 0, sizeof *i);
 }
 
-// exported: the image is also an MTLTexture (MetalFX's output: vk_mfxfg_image_export)
-static int img_make_ex(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFormat f, int exported) {
+static int img_make(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFormat f) {
     const VkCtx *c = vk_ctx();
-    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = exported ? vk_mfxfg_image_export() : NULL,
-                            .imageType = VK_IMAGE_TYPE_2D, .format = f,
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
                             .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -303,10 +288,6 @@ static int img_make_ex(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFor
                            .pImageMemoryBarriers = &b};
     vkCmdPipelineBarrier2(cb, &di);
     return 1;
-}
-
-static int img_make(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFormat f) {
-    return img_make_ex(cb, i, w, h, f, 0);
 }
 
 static void barrier(VkCommandBuffer cb) {
@@ -395,7 +376,6 @@ static void free_all(int wait) {
     if (G.feat) vk_ngx_fg_release(G.feat);
     G.feat = NULL;
     vk_ffxfg_release();
-    vk_mfxfg_release();
     for (int i = 0; i < MAX_GEN; i++) img_free(&G.gen[i]);
     img_free(&G.hud), img_free(&G.real), img_free(&G.sdr), img_free(&G.hud8);
     G.w = G.h = G.rw = G.rh = 0;
@@ -483,12 +463,12 @@ static int ensure(VkCommandBuffer cb, int *fresh) {
         return 0;
     }
     for (int i = 0; i < G.n; i++)
-        if (!G.gen[i].img && !img_make_ex(cb, &G.gen[i], G.w, G.h, G.fmt, G.meth == M_MFX)) {
+        if (!G.gen[i].img && !img_make(cb, &G.gen[i], G.w, G.h, G.fmt)) {
             free_all(0);
             fail("image creation");
             return 0;
         }
-    if (G.meth != M_DLSS) {   // FSR 3 and MetalFX make their own images at their first evaluation
+    if (G.meth != M_DLSS) {   // FSR 3: vk_ffxfg.c makes its own images at its first evaluation
         barrier(cb);
         return 1;
     }
@@ -594,8 +574,7 @@ static void hold(VkCommandBuffer cb, VkBuffer hint) {
 
 // vk_present_pre_record's hook: at the start of the blit's command buffer, before anything reads src. Returns the
 // image the blit shows: the first generated frame, or src when none was made.
-static VkImage record(VkCommandBuffer *cbp, VkImage src, unsigned slot, VkFormat *fmt) {
-    VkCommandBuffer cb = *cbp;
+static VkImage record(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt) {
     if (!G.armed || src != G.win) return src;
     G.armed = 0;
     int fresh = 0;
@@ -623,23 +602,6 @@ static VkImage record(VkCommandBuffer *cbp, VkImage src, unsigned slot, VkFormat
         barrier(cb);
     }
     int reset = f->reset || fresh || !G.prev_shown || f->frame_id != G.last_id + 1;
-    if (G.meth == M_MFX) {   // Apple MetalFX: the interpolator, on Metal between the blit's two halves (*cbp: the second)
-        MfxFgEval e = {.back = G.real.img, .back_view = G.real.view, .hudless = G.hud.img, .hudless_view = G.hud.view,
-                       .out = G.gen[0].img, .format = G.fmt, .w = G.w, .h = G.h, .depth = f->depth_view, .mv = f->mv_view,
-                       .rw = f->rw, .rh = f->rh, .jitter = {f->jitter[0], f->jitter[1]}, .near_z = f->near_z,
-                       .far_z = f->far_z, .fov_y = f->fov_y, .dt_ms = (float)G.period_ns / 1e6f, .reset = reset};
-        if (!vk_mfxfg_evaluate(cbp, slot, &e)) {
-            fail("Apple MetalFX frame interpolation");
-            return src;
-        }
-        G.last_id = f->frame_id;
-        G.sets++;
-        G.evaluated = 1;
-        *fmt = G.fmt;
-        if (reset) return G.real.img;
-        G.made = 1;
-        return G.gen[0].img;
-    }
     if (G.meth == M_FSR) {   // AMD FSR 3: the optical flow and the interpolation into the one frame between
         FfxFgEval e = {.back = G.real.img, .back_view = G.real.view, .hudless = G.hud.img, .hudless_view = G.hud.view,
                        .out = G.gen[0].img, .out_view = G.gen[0].view, .format = G.fmt, .w = G.w, .h = G.h,
@@ -801,7 +763,6 @@ void vk_dlssg_release(void) {
     capture_free();
     hold_release();
     vk_ffxfg_shutdown();
-    vk_mfxfg_shutdown();
 }
 
 // ---------------------------------------------------------------- the menu and the overlay
