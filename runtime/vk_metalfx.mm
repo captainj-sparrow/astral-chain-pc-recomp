@@ -350,10 +350,6 @@ extern "C" void vk_metalfx_init(void) {
 
 extern "C" int vk_metalfx_available(void) { return M.available && !M.failed; }
 
-extern "C" id<MTLDevice> vk_metalfx_device(void) { return M.available ? M.device : nil; }
-extern "C" id<MTLCommandQueue> vk_metalfx_queue(void) { return M.available ? M.queue : nil; }
-extern "C" id<MTLTexture> vk_metalfx_texture(VkImage img) { return export_texture(img); }
-
 extern "C" void vk_metalfx_warm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int hdr) {
     if (!vk_metalfx_available() || !w || !h) return;
     if (!ow) ow = w;

@@ -192,9 +192,6 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                      "NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the "
                                      "game, up to 4x. AMD FSR 3: most recent GPUs, 2x. Automatic takes DLSS where it can "
                                      "run, else FSR 3.",
-    [UI_MENU_FRAMEGEN_METHOD_DESC_APPLE] = "How the frames between are made. Apple MetalFX: built into macOS 26 or newer, "
-                                           "2x, and the lighter of the two on Apple's GPUs. AMD FSR 3: 2x. Automatic "
-                                           "takes MetalFX where it can run, else FSR 3.",
     [UI_MENU_FRAMEGEN_METHOD_DLSS] = "NVIDIA DLSS",
     [UI_MENU_FRAMEGEN_METHOD_FSR] = "AMD FSR 3",
     [UI_MENU_FRAMEGEN_NEEDS_TAA] = "needs an upscaler",
