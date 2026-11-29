@@ -1,45 +1,8 @@
 #version 450
 // Ambient occlusion (runtime/vk_ao.c run): the blur that averages ao.comp's 4x4 pattern out, at the occlusion's own
-// resolution, where it costs a quarter of what it did per pixel of the light target, and the step that turns the
-// visibility into the factor on the light. Each texel averages the 4x4 texels from two before it to one after it, the
-// pattern's span, so every pattern value counts once; the average therefore sits half a texel before the texel on each
-// axis, which ao_apply.frag takes into account. Each texel also counts by how close its view z is to the centre's, 1
-// over the near half of the tolerance, so occlusion stays on its side of a depth edge and a surface that slants away
-// still counts its texels alike.
-// The visibility becomes what is left of the ambient light through a fixed curve (vk_ao.c AO_OPEN, AO_POWER,
-// AO_MULTIBOUNCE): visibilities from "open" up are 1, the rest, scaled to 0..1, is raised to "power" and lifted by the
-// multi-bounce fit.
-// The factor then takes that occlusion on one part of the pixel only, per colour channel.
-// It spares the game's fog. Astral Chain's opaque fragment shaders end with their distance fog:
-//   t   = pow(clamp((distance to the camera - start) / range, 0, 1), exponent)
-//   f   = t * cube.a * (1 + h * (bright - 1)),   h = clamp(luminance of the lit surface - threshold, 0, 1)
-//   out = mix(lit surface, cube.rgb * scale, f)
-// with cube a small cube map read along the direction from the camera to the surface, in world space. The fog is light
-// scattered in front of the surface, which nothing near that surface hides, and it can be most of a pixel's light with
-// a small f: in a misty street at 20 m, f is 0.03 and the fog's colour 500 times the surface's. Multiplying the whole
-// pixel by the occlusion dug dark, blurred shapes into the mist around every distant object. The same fog is computed
-// here from the texel's view-space position and the light target's pixel the texel stands for, and what is left of
-// that pixel is the surface's light.
-// And, with LIT (a specialization constant: the frame's ambient light is known, vk_ao.c frame_light), it spares what
-// the sky did not give. The game's opaque shaders light a surface with
-//   mask x albedo x ambient(N) + local lights + reflections + what the surface emits
-// where ambient(N) is the ambient cube map read along the normal times a constant of the c5 block. Occlusion hides
-// the sky, so it takes light from the first term and from the reflections of the surroundings. The albedo is not
-// known here, but it is at most ALBEDO, which bounds what the sky gives: the occlusion is taken on
-// min(surface, ALBEDO x ambient(N)) of the pixel. A pixel brighter than the ambient light can explain (a sign, a
-// surface under a lamp) keeps the rest.
-// Without LIT the whole surface takes the occlusion, and it lets go of what glows instead: where the light target is
-// several times its typical brightness (ao_meter.comp), a lit sign, a lamp, a fire's glow on the ground, the
-// visibility goes to 1, so emissive surfaces are not dimmed.
-// Each channel's factor is 1 - (1 - k) x part / pixel, k being what is left of the ambient light: it never goes below
-// the plain occlusion k nor above 1. Where the pixel holds less light than the fog computed here (a surface drawn
-// without fog), the part is 0.
-// The bounce of the gi level (vk_ao.c, vk_rc.c; with LIT and world0.w > 0, which the other levels never set): g, the
-// light the visible surfaces send this one over the ambient light, from rc_resolve.comp's probes in mean_tex, blended
-// to the texel between the 4 probes around it by distance and by how close their view z is to its own (the nearest in
-// depth when none matches). It is capped, scaled and faded out with distance (the probes are least steady far away),
-// and the factor becomes 1 + share x (g - (1 - k)): the part the sky gives gets g of the ambient light on top of what
-// the occlusion leaves. It can then exceed 1 (ao_apply.frag lets it, up to 1 + the cap).
+// resolution, and the step that turns the visibility into the factor on the light.
+// Cooperatively loads the 11x11 tile of ao_tex into shared memory (lossless fp16 packing, 968 bytes) so each 8x8
+// workgroup performs 121 texelFetch calls instead of 1,344 across the 4x4 bilateral blur and LIT normal reconstruction.
 // In: .rgb the visibility per channel, .a view z (0 sky). Out: .rgb the factor on the light, .a view z (0 sky).
 layout(constant_id = 0) const bool LIT = false;
 const float ALBEDO = 0.9;   // no surface reflects more of the ambient light than this
@@ -53,24 +16,18 @@ layout(binding = 4) uniform samplerCube fog_tex;   // the game's fog cube map; a
 layout(binding = 5) uniform samplerCube amb_tex;   // one coarse level of the game's ambient cube map; a stand-in
                                                    // without LIT
 layout(push_constant) uniform P {
-    vec4 glow;          // x: light-target pixels per occlusion texel; y, z: the brightness, in multiples of the typical
-                        // one, where the occlusion starts to fade and where it is gone; w: 1 with the game's fog known
-    vec4 curve;         // open, power, 2 for the view of the occluded part alone (vk_ao.c AC_AO_DEBUG=2) or else the
-                        // albedo of the multi-bounce fit (0: off; vk_ao.c AO_MULTIBOUNCE), the ambient light's
-                        // factor on amb_tex
+    vec4 glow;          // x: light-target pixels per occlusion texel; y, z: glow fade thresholds (or bounce fade
+                        // distances with LIT at gi); w: 1 with the game's fog known
+    vec4 curve;         // open, power, 2 for part view or multi-bounce albedo, ambient light's factor on amb_tex
     vec4 ndc_to_view;   // view x = z * (ndc.x * a + b), view y = z * (ndc.y * c + d), as in ao.comp
     vec4 size;          // light target width, height, the fog's luminance threshold, its factor on bright surfaces
-    vec4 world0, world1, world2;   // .xyz: the rows of the view-to-world rotation; .w with LIT at the gi level: the
-                                   // probe spacing in texels (0: no bounce), the cap on g, the strength
-                                   // (glow.y and glow.z then: the distances where the bounce starts to fade and is gone)
+    vec4 world0, world1, world2;   // .xyz: the rows of the view-to-world rotation; .w with LIT at gi: probe spacing,
+                                   // cap on g, strength
     vec4 fog;           // start, 1 / range, exponent, colour scale
 } pc;
 
-// The view-space position at light-target window position win with view z.
-vec3 view_at(vec2 win, float z) {
-    vec2 ndc = vec2(win.x / pc.size.x * 2.0 - 1.0, 1.0 - win.y / pc.size.y * 2.0);
-    return z * vec3(ndc.x * pc.ndc_to_view.x + pc.ndc_to_view.y, ndc.y * pc.ndc_to_view.z + pc.ndc_to_view.w, 1.0);
-}
+// 11x11 tile covers wg_base + [-2..8] x [-2..8]: both the 4x4 blur [-2..1] and the 4 normal neighbours [+/-1].
+shared uvec2 s_ao[11][11];
 
 vec3 to_world(vec3 v) { return vec3(dot(pc.world0.xyz, v), dot(pc.world1.xyz, v), dot(pc.world2.xyz, v)); }
 
@@ -87,38 +44,27 @@ float fog_of(vec3 pv, vec3 c, out vec3 colour) {
     return f;
 }
 
-// The view position of the occlusion texel t wherever it is: a texel past the border stands at its own place with the
-// border's z, so the difference to it is never zero.
-vec3 pos_of(ivec2 t, ivec2 size) {
-    return view_at((vec2(t) * pc.glow.x) + 0.5, texelFetch(ao_tex, clamp(t, ivec2(0), size - 1), 0).a);
-}
-
 // The nearer of two neighbour differences: across an edge the far side belongs to another surface (as in ao.comp).
 vec3 nearer(vec3 c, vec3 a, vec3 b) {
     vec3 da = c - a, db = b - c;
     return abs(da.z) < abs(db.z) ? da : db;
 }
 
-// g at occlusion texel p of view z: probe i stands at texel i * spacing + spacing / 2 (rc_trace.comp), and this
-// texel's value sits half a texel before its centre (as the blurred visibility), at p. Limit: rc_trace.comp and
-// rc_resolve.comp bring a last probe past the border back to the last texel (a size whose remainder by the spacing is
-// 1 to spacing / 2); its position here is the unbounded one, off by up to spacing / 2 texels on the last two columns or
-// rows.
 vec3 bounce_at(ivec2 p, float z) {
     int sp = int(pc.world0.w);
     ivec2 gs = textureSize(mean_tex, 0);
     vec2 u = (vec2(p) - float(sp / 2) - 0.5) / float(sp);
     ivec2 i0 = ivec2(floor(u));
     vec2 f = u - vec2(i0);
-    float tol = (0.04 * abs(z) + 0.05) * 2.0, wsum = 0.0, near = 1e30;
+    float inv_tol = -2.0 / ((0.04 * abs(z) + 0.05) * 2.0);
+    float wsum = 0.0, near = 1e30;
     vec3 sum = vec3(0.0), nearv = vec3(0.0);
     for (int y = 0; y < 2; y++)
         for (int x = 0; x < 2; x++) {
             vec4 g = texelFetch(mean_tex, clamp(i0 + ivec2(x, y), ivec2(0), gs - 1), 0);
-            // rc_resolve.comp writes finite values; a non-finite one would give NaN even at weight 0
             if (g.a == 0.0 || any(isnan(g)) || any(isinf(g))) continue;
             float dz = abs(g.a - z);
-            float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y) * clamp(2.0 - 2.0 * dz / tol, 0.0, 1.0);
+            float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y) * clamp(2.0 + dz * inv_tol, 0.0, 1.0);
             sum += g.rgb * w;
             wsum += w;
             if (dz < near) near = dz, nearv = g.rgb;
@@ -127,25 +73,47 @@ vec3 bounce_at(ivec2 p, float z) {
 }
 
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = textureSize(ao_tex, 0);
+    ivec2 size = textureSize(ao_tex, 0);
+    ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 tile_orig = wg_base - 2;
+    ivec2 lim = size - 1;
+
+    int tid = int(gl_LocalInvocationIndex);
+    for (int idx = tid; idx < 121; idx += 64) {
+        int ty = idx / 11;
+        int tx = idx - ty * 11;
+        vec4 a = texelFetch(ao_tex, clamp(tile_orig + ivec2(tx, ty), ivec2(0), lim), 0);
+        s_ao[ty][tx] = uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    float z = texelFetch(ao_tex, p, 0).a;
+
+    int lx = int(gl_LocalInvocationID.x) + 2;
+    int ly = int(gl_LocalInvocationID.y) + 2;
+    float z = unpackHalf2x16(s_ao[ly][lx].y).y;
     if (z == 0.0) {   // the sky
         imageStore(ao_out, p, vec4(1.0, 1.0, 1.0, 0.0));
         return;
     }
-    float tol = 0.04 * abs(z) + 0.05, wsum = 0.0;
+
+    float inv_tol = -2.0 / (0.04 * abs(z) + 0.05);
+    float wsum = 0.0;
     vec3 sum = vec3(0.0);
     for (int y = -2; y < 2; y++)
         for (int x = -2; x < 2; x++) {
-            vec4 a = texelFetch(ao_tex, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0);
-            float w = a.a == 0.0 ? 0.0 : clamp(2.0 - 2.0 * abs(a.a - z) / tol, 0.0, 1.0);
-            sum += a.rgb * w;
+            uvec2 pk = s_ao[ly + y][lx + x];
+            vec2 rg = unpackHalf2x16(pk.x);
+            vec2 ba = unpackHalf2x16(pk.y);
+            float w = ba.y == 0.0 ? 0.0 : clamp(2.0 + abs(ba.y - z) * inv_tol, 0.0, 1.0);
+            sum += vec3(rg, ba.x) * w;
             wsum += w;
         }
     vec3 v = sum / wsum;   // the texel itself always counts
+
     if (!LIT) {            // the whole surface takes the occlusion: what glows is let go
-        vec2 uv = (vec2(p) + 0.5) * pc.glow.x / vec2(textureSize(light_tex, 0));
+        vec2 uv = (vec2(p) + 0.5) * pc.glow.x / pc.size.xy;
         float lum = dot(textureLod(light_tex, uv, 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
         float typical = texelFetch(mean_tex, ivec2(0), 0).r;
         v = mix(v, vec3(1.0), smoothstep(pc.glow.y * typical, pc.glow.z * typical, lum));
@@ -153,18 +121,20 @@ void main() {
     vec3 k = pow(clamp(v / pc.curve.x, 0.0, 1.0), vec3(pc.curve.y));   // what is left of the ambient light
     bool part_view = pc.curve.z > 1.5;
     if (!part_view && pc.curve.z > 0.0) {
-        // The surfaces that hide the sky send part of it back; ao.comp counts those darker than the ambient light as
-        // black. The multi-bounce fit of Jimenez et al. 2016 ("Practical Real-Time Strategies for Accurate Indirect
-        // Occlusion", its multi-bounce approximation) gives what is left after the bounces when the surroundings have
-        // the albedo rho: ((a k + b) k + c) k, never below k, 1 at k = 1, lifting the deepest occlusion most.
         float rho = pc.curve.z;
         vec3 a = vec3(2.0404 * rho - 0.3324), b = vec3(-4.7951 * rho + 0.6417), c3 = vec3(2.7552 * rho + 0.6903);
         k = max(k, ((k * a + b) * k + c3) * k);
     }
+
+    vec2 w2v_scale = vec2(2.0 * pc.ndc_to_view.x / pc.size.x, -2.0 * pc.ndc_to_view.z / pc.size.y);
+    vec2 w2v_bias = vec2(pc.ndc_to_view.y - pc.ndc_to_view.x, pc.ndc_to_view.w + pc.ndc_to_view.z);
+
     vec3 g = vec3(0.0);
     bool bounce = LIT && pc.world0.w > 0.0 && !part_view;
     if (bounce) {   // faded out first: beyond the fade no probe is read and g stays 0 (the open texel stops early)
-        float dist = length(view_at((vec2(p) * pc.glow.x) + 0.5, z));
+        vec2 win_p = vec2(p) * pc.glow.x + 0.5;
+        vec3 pv_p = z * vec3(win_p * w2v_scale + w2v_bias, 1.0);
+        float dist = length(pv_p);
         float fade = clamp((pc.glow.z - dist) / (pc.glow.z - pc.glow.y), 0.0, 1.0);
         if (fade > 0.0) g = min(bounce_at(p, z), vec3(pc.world1.w)) * pc.world2.w * fade;
     }
@@ -174,14 +144,24 @@ void main() {
     }
     // the light target's pixel this texel stands for (ao_prep.comp), and the surface's part of it
     ivec2 q = min(p * int(pc.glow.x), ivec2(pc.size.xy) - 1);
-    vec3 pv = view_at(vec2(q) + 0.5, z);
+    vec2 q_win = vec2(q) + 0.5;
+    vec3 pv = z * vec3(q_win * w2v_scale + w2v_bias, 1.0);
     vec3 c = texelFetch(light_tex, q, 0).rgb, colour = vec3(0.0);
     float f = pc.glow.w > 0.5 ? fog_of(pv, c, colour) : 0.0;
     vec3 part = max(c - colour * f, 0.0);
     if (LIT) {
-        // the normal, as ao.comp makes it (window y down is view y up), and what the sky gives along it at most
-        vec3 dx = nearer(pv, pos_of(p - ivec2(1, 0), size), pos_of(p + ivec2(1, 0), size));
-        vec3 dy = nearer(pv, pos_of(p + ivec2(0, 1), size), pos_of(p - ivec2(0, 1), size));
+        // the normal from the LDS-cached neighbour depths (window y down is view y up)
+        float zl = unpackHalf2x16(s_ao[ly][lx - 1].y).y;
+        float zr = unpackHalf2x16(s_ao[ly][lx + 1].y).y;
+        float zd = unpackHalf2x16(s_ao[ly + 1][lx].y).y;
+        float zu = unpackHalf2x16(s_ao[ly - 1][lx].y).y;
+        vec2 win_c = vec2(p) * pc.glow.x + 0.5;
+        vec3 pl = zl * vec3((win_c - vec2(pc.glow.x, 0.0)) * w2v_scale + w2v_bias, 1.0);
+        vec3 pr = zr * vec3((win_c + vec2(pc.glow.x, 0.0)) * w2v_scale + w2v_bias, 1.0);
+        vec3 pd = zd * vec3((win_c + vec2(0.0, pc.glow.x)) * w2v_scale + w2v_bias, 1.0);
+        vec3 pu = zu * vec3((win_c - vec2(0.0, pc.glow.x)) * w2v_scale + w2v_bias, 1.0);
+        vec3 dx = nearer(pv, pl, pr);
+        vec3 dy = nearer(pv, pd, pu);
         vec3 N = normalize(cross(dx, dy));
         if (dot(N, pv) > 0.0) N = -N;
         vec3 ambient = pc.curve.w * textureLod(amb_tex, to_world(N), 0.0).rgb;

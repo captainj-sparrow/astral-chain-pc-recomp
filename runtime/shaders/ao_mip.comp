@@ -1,0 +1,35 @@
+#version 450
+// Ambient occlusion (runtime/vk_ao.c run): downsamples the tail mip levels (4 and 5) of ao_src.comp's light image
+// from level 3 in one tiny compute dispatch, keeping the whole chain on the compute pipe.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src_mip3;    // level 3 alone, linear
+layout(binding = 1, rgba16f) uniform writeonly image2D dst_mip4;
+layout(binding = 2, rgba16f) uniform writeonly image2D dst_mip5;
+layout(push_constant) uniform P {
+    ivec4 dims;   // mip4 width, mip4 height, mip5 width, mip5 height (0 if no mip5)
+} pc;
+
+shared vec4 s_mip[8][8];
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    vec4 v4 = vec4(0.0);
+    if (p.x < pc.dims.x && p.y < pc.dims.y) {
+        vec2 uv = (vec2(p) + 0.5) / vec2(pc.dims.xy);
+        v4 = textureLod(src_mip3, uv, 0.0);
+        imageStore(dst_mip4, p, v4);
+    }
+    s_mip[lid.y][lid.x] = v4;
+    barrier();
+
+    if (pc.dims.z > 0 && (lid.x & 1) == 0 && (lid.y & 1) == 0) {
+        ivec2 p5 = wg * 4 + (lid >> 1);
+        if (p5.x < pc.dims.z && p5.y < pc.dims.w) {
+            vec4 v5 = 0.25 * (s_mip[lid.y][lid.x] + s_mip[lid.y][lid.x + 1] +
+                              s_mip[lid.y + 1][lid.x] + s_mip[lid.y + 1][lid.x + 1]);
+            imageStore(dst_mip5, p5, v5);
+        }
+    }
+}

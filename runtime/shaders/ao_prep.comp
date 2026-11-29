@@ -1,27 +1,91 @@
 #version 450
 // Ambient occlusion, first step (runtime/vk_ao.c run): the view-space z of target pixel p * scale, one per occlusion
-// texel, through the inverse projection (vk_ao.c AO_SCALE: 2, half resolution). ao.comp then reads this 4-byte image instead of the 8-byte depth-stencil one, which keeps its many scattered
-// reads in cache. 0 marks the sky (cleared depth): no view-space point has z 0 in front of the camera.
+// texel, through the inverse projection (vk_ao.c AO_SCALE: 2, half resolution), plus a 4-level depth-aware MIP pyramid
+// generated in shared memory in the same dispatch (after XeGTAO's PrefilterDepths16x16). ao.comp reads mip 0 for
+// normals and near samples and coarser mips for far samples so scattered horizon reads stay in L1 cache. 0 marks the
+// sky (cleared depth): no view-space point has z 0 in front of the camera.
 // The replay's viewports have negative heights, so window y grows downwards from ndc y = +1 (as in dlaa_mv.comp).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D depth_tex;
-layout(binding = 1, r32f) uniform writeonly image2D z_out;
+layout(binding = 1, r32f) uniform writeonly image2D z_mip0;
+layout(binding = 2, r32f) uniform writeonly image2D z_mip1;
+layout(binding = 3, r32f) uniform writeonly image2D z_mip2;
+layout(binding = 4, r32f) uniform writeonly image2D z_mip3;
 layout(push_constant) uniform P {
     vec4 inv2, inv3;   // rows 2 and 3 of the inverse projection, row-major
     vec4 size;         // target width, height, 1 for -1..1 clip depth (0 for 0..1), scale
+    vec4 extra;        // 1/target_w, 1/target_h, z_levels (1..4), 0
 } pc;
 
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= imageSize(z_out).x || p.y >= imageSize(z_out).y) return;
-    ivec2 q = min(p * int(pc.size.w), ivec2(pc.size.xy) - 1);
+shared float s_z[8][8];
+
+float depth_to_z(ivec2 p, ivec2 sz) {
+    ivec2 q = min(p * int(pc.size.w), sz - 1);
     float d = texelFetch(depth_tex, q, 0).r;
-    float z = 0.0;
-    if (d < 1.0) {
-        vec2 win = vec2(q) + 0.5;
-        vec4 ndc = vec4(win.x / pc.size.x * 2.0 - 1.0, 1.0 - win.y / pc.size.y * 2.0, pc.size.z > 0.5 ? d * 2.0 - 1.0 : d,
-                        1.0);
-        z = dot(pc.inv2, ndc) / dot(pc.inv3, ndc);
+    if (d >= 1.0) return 0.0;
+    vec2 win = vec2(q) + 0.5;
+    vec4 ndc = vec4(win.x * pc.extra.x * 2.0 - 1.0, 1.0 - win.y * pc.extra.y * 2.0,
+                    pc.size.z > 0.5 ? d * 2.0 - 1.0 : d, 1.0);
+    return dot(pc.inv2, ndc) / dot(pc.inv3, ndc);
+}
+
+// Depth-aware 2x2 filter (after XeGTAO): averages samples belonging to the closest surface, dropping sky and
+// far background behind a depth edge so edges stay sharp without producing mid-air depths.
+float filter_z(float z0, float z1, float z2, float z3) {
+    float a0 = z0 == 0.0 ? 1e30 : abs(z0);
+    float a1 = z1 == 0.0 ? 1e30 : abs(z1);
+    float a2 = z2 == 0.0 ? 1e30 : abs(z2);
+    float a3 = z3 == 0.0 ? 1e30 : abs(z3);
+    float amin = min(min(a0, a1), min(a2, a3));
+    if (amin > 1e29) return 0.0;
+    float inv_tol = -1.0 / (0.04 * amin + 0.05);
+    float w0 = z0 == 0.0 ? 0.0 : clamp(1.0 + (a0 - amin) * inv_tol, 0.0, 1.0);
+    float w1 = z1 == 0.0 ? 0.0 : clamp(1.0 + (a1 - amin) * inv_tol, 0.0, 1.0);
+    float w2 = z2 == 0.0 ? 0.0 : clamp(1.0 + (a2 - amin) * inv_tol, 0.0, 1.0);
+    float w3 = z3 == 0.0 ? 0.0 : clamp(1.0 + (a3 - amin) * inv_tol, 0.0, 1.0);
+    return (z0 * w0 + z1 * w1 + z2 * w2 + z3 * w3) / (w0 + w1 + w2 + w3);
+}
+
+void main() {
+    ivec2 sz = ivec2(pc.size.xy);
+    ivec2 m0 = imageSize(z_mip0);
+    int levels = int(pc.extra.z);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    ivec2 p0 = wg * 16 + lid * 2;
+
+    float z00 = depth_to_z(min(p0, m0 - 1), sz);
+    float z10 = depth_to_z(min(p0 + ivec2(1, 0), m0 - 1), sz);
+    float z01 = depth_to_z(min(p0 + ivec2(0, 1), m0 - 1), sz);
+    float z11 = depth_to_z(min(p0 + ivec2(1, 1), m0 - 1), sz);
+
+    if (p0.x < m0.x && p0.y < m0.y) imageStore(z_mip0, p0, vec4(z00));
+    if (p0.x + 1 < m0.x && p0.y < m0.y) imageStore(z_mip0, p0 + ivec2(1, 0), vec4(z10));
+    if (p0.x < m0.x && p0.y + 1 < m0.y) imageStore(z_mip0, p0 + ivec2(0, 1), vec4(z01));
+    if (p0.x + 1 < m0.x && p0.y + 1 < m0.y) imageStore(z_mip0, p0 + ivec2(1, 1), vec4(z11));
+
+    float z1 = filter_z(z00, z10, z01, z11);
+    if (levels > 1) {
+        ivec2 p1 = wg * 8 + lid;
+        ivec2 m1 = m0 >> 1;
+        if (p1.x < m1.x && p1.y < m1.y) imageStore(z_mip1, p1, vec4(z1));
     }
-    imageStore(z_out, p, vec4(z));
+    s_z[lid.y][lid.x] = z1;
+    barrier();
+
+    if (levels > 2 && (lid.x & 1) == 0 && (lid.y & 1) == 0) {
+        float z2 = filter_z(s_z[lid.y][lid.x], s_z[lid.y][lid.x + 1], s_z[lid.y + 1][lid.x], s_z[lid.y + 1][lid.x + 1]);
+        ivec2 p2 = wg * 4 + (lid >> 1);
+        ivec2 m2 = m0 >> 2;
+        if (p2.x < m2.x && p2.y < m2.y) imageStore(z_mip2, p2, vec4(z2));
+        s_z[lid.y][lid.x] = z2;
+    }
+    barrier();
+
+    if (levels > 3 && (lid.x & 3) == 0 && (lid.y & 3) == 0) {
+        float z3 = filter_z(s_z[lid.y][lid.x], s_z[lid.y][lid.x + 2], s_z[lid.y + 2][lid.x], s_z[lid.y + 2][lid.x + 2]);
+        ivec2 p3 = wg * 2 + (lid >> 2);
+        ivec2 m3 = m0 >> 3;
+        if (p3.x < m3.x && p3.y < m3.y) imageStore(z_mip3, p3, vec4(z3));
+    }
 }

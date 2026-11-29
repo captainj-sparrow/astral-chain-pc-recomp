@@ -123,6 +123,7 @@
 #include "ao_apply_spv.h"
 #include "ao_blur_spv.h"
 #include "ao_meter_spv.h"
+#include "ao_mip_spv.h"
 #include "ao_prep_spv.h"
 #include "ao_spv.h"
 #include "ao_src_spv.h"
@@ -135,6 +136,7 @@
 
 #define CAM_BYTES 256u        // the c3 camera block: vec4 rows 0-15
 #define Z_FORMAT VK_FORMAT_R32_SFLOAT   // ao_prep.comp: view z (storage support is mandatory)
+#define Z_LEVELS 4u           // mip levels of view z (ao_prep.comp builds 0..3 in one dispatch)
 #define AO_RADIUS 1.5f        // world radius of the search, metres: reaches under cars and along walls
 #define AO_SCALE 2u           // light-target pixels per occlusion texel, each way
 #define AO_REACH 4.0f         // the search covers at most 1/AO_REACH of the picture's height: close surfaces, close-ups
@@ -190,21 +192,22 @@ static struct {
     // pipelines
     int tried, ok;
     VkSampler nearest, linear, trilinear;
-    VkDescriptorSetLayout dsl_c, dsl_b, dsl_a;   // ao_prep and ao_meter; ao, ao_src and the blur; the apply
-    VkPipelineLayout lay_c, lay_b, lay_a;
-    VkPipeline comp[3];        // ao_prep, ao_meter, ao_src
+    VkDescriptorSetLayout dsl_c, dsl_prep, dsl_src, dsl_mip, dsl_b, dsl_a;
+    VkPipelineLayout lay_c, lay_prep, lay_src, lay_mip, lay_b, lay_a;
+    VkPipeline comp[4];        // ao_prep, ao_meter, ao_src, ao_mip
     VkPipeline gather[2], blurp[2];   // ao.comp and ao_blur.comp, [1] with the game's ambient light (LIT)
     struct { VkFormat fmt; int debug; VkPipeline p; } apply[MAX_APPLY];
     int napply;
-    // the images at the occlusion's resolution: view z, the occlusion, the factor on the light; the 1x1 brightness;
-    // and a 1x1 cube map bound in the fog's or the ambient light's place when the frame has none (never read)
+    // the images at the occlusion's resolution: view z (with Z_LEVELS mips), the occlusion, the factor on the light;
+    // the 1x1 brightness; and a 1x1 cube map bound in the fog's or the ambient light's place when the frame has none
     struct { VkImage img; VmaAllocation mem; VkImageView view; } im[N_IM];
+    VkImageView z_mip[Z_LEVELS];   // per-mip 1-level storage views of im[0] for ao_prep.comp
+    uint32_t z_levels;
     uint32_t iw, ih;
-    // the light sent out (ao_src.comp) at half the occlusion's resolution, with its levels (src_view0: level 0 alone),
-    // made with the images above
+    // the light sent out (ao_src.comp) at half the occlusion's resolution, with its levels and per-mip views
     VkImage src;
     VmaAllocation src_mem;
-    VkImageView src_view, src_view0;
+    VkImageView src_view, src_mip[SRC_LEVELS];
     uint32_t src_levels;
     // this frame
     VkExecTarget light, depth;  // the light target and scene depth of the last light-target pass
@@ -263,7 +266,7 @@ static VkShaderModule module(VkDevice d, const uint32_t *code, size_t size) {
 }
 
 static VkDescriptorSetLayout set_layout(VkDevice d, const VkDescriptorType *types, uint32_t n, VkShaderStageFlags st) {
-    VkDescriptorSetLayoutBinding b[6];
+    VkDescriptorSetLayoutBinding b[8];
     for (uint32_t i = 0; i < n; i++)
         b[i] = (VkDescriptorSetLayoutBinding){.binding = i, .descriptorType = types[i], .descriptorCount = 1,
                                               .stageFlags = st};
@@ -318,29 +321,34 @@ static int init(void) {
     VkSamplerCreateInfo st = sl;                      // the light sent out, between its levels (RGBA16F filters)
     st.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, st.maxLod = VK_LOD_CLAMP_NONE;
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    // ao.comp: view z, its output, the light sent out, the ambient cube map. ao_src.comp: view z, its output, the light
-    // target, -, the fog's cube map. ao_blur.comp: the occlusion, its output, the light target, its brightness, the
-    // fog's cube map, the ambient cube map.
-    const VkDescriptorType tc[2] = {S, I}, tb[6] = {S, I, S, S, S, S}, ta[2] = {S, S};
+    const VkDescriptorType tc[2] = {S, I}, tp[5] = {S, I, I, I, I}, ts[7] = {S, S, S, I, I, I, I},
+                           tm[3] = {S, I, I}, tb[6] = {S, I, S, S, S, S}, ta[2] = {S, S};
     if (vkCreateSampler(d, &si, NULL, &A.nearest) != VK_SUCCESS || vkCreateSampler(d, &sl, NULL, &A.linear) != VK_SUCCESS ||
         vkCreateSampler(d, &st, NULL, &A.trilinear) != VK_SUCCESS ||
         !(A.dsl_c = set_layout(d, tc, 2, VK_SHADER_STAGE_COMPUTE_BIT)) ||
+        !(A.dsl_prep = set_layout(d, tp, 5, VK_SHADER_STAGE_COMPUTE_BIT)) ||
+        !(A.dsl_src = set_layout(d, ts, 7, VK_SHADER_STAGE_COMPUTE_BIT)) ||
+        !(A.dsl_mip = set_layout(d, tm, 3, VK_SHADER_STAGE_COMPUTE_BIT)) ||
         !(A.dsl_b = set_layout(d, tb, 6, VK_SHADER_STAGE_COMPUTE_BIT)) ||
         !(A.dsl_a = set_layout(d, ta, 2, VK_SHADER_STAGE_FRAGMENT_BIT)) ||
         !(A.lay_c = pipe_layout(d, &A.dsl_c, VK_SHADER_STAGE_COMPUTE_BIT, 64)) ||
+        !(A.lay_prep = pipe_layout(d, &A.dsl_prep, VK_SHADER_STAGE_COMPUTE_BIT, 64)) ||
+        !(A.lay_src = pipe_layout(d, &A.dsl_src, VK_SHADER_STAGE_COMPUTE_BIT, 128)) ||
+        !(A.lay_mip = pipe_layout(d, &A.dsl_mip, VK_SHADER_STAGE_COMPUTE_BIT, 16)) ||
         !(A.lay_b = pipe_layout(d, &A.dsl_b, VK_SHADER_STAGE_COMPUTE_BIT, 128)) ||
         !(A.lay_a = pipe_layout(d, &A.dsl_a, VK_SHADER_STAGE_FRAGMENT_BIT, 64))) {
         rt_log("vk: ambient occlusion off: its pipeline layouts could not be created");
         return 0;
     }
-    A.comp[0] = comp_pipeline(ao_prep_spv, sizeof ao_prep_spv, A.lay_c, 0);
+    A.comp[0] = comp_pipeline(ao_prep_spv, sizeof ao_prep_spv, A.lay_prep, 0);
     A.comp[1] = comp_pipeline(ao_meter_spv, sizeof ao_meter_spv, A.lay_c, 0);
-    A.comp[2] = comp_pipeline(ao_src_spv, sizeof ao_src_spv, A.lay_b, 0);
+    A.comp[2] = comp_pipeline(ao_src_spv, sizeof ao_src_spv, A.lay_src, 0);
+    A.comp[3] = comp_pipeline(ao_mip_spv, sizeof ao_mip_spv, A.lay_mip, 0);
     for (int i = 0; i < 2; i++) {
         A.gather[i] = comp_pipeline(ao_spv, sizeof ao_spv, A.lay_b, i);
         A.blurp[i] = comp_pipeline(ao_blur_spv, sizeof ao_blur_spv, A.lay_b, i);
     }
-    if (!A.comp[0] || !A.comp[1] || !A.comp[2] || !A.gather[0] || !A.gather[1] || !A.blurp[0] || !A.blurp[1]) {
+    if (!A.comp[0] || !A.comp[1] || !A.comp[2] || !A.comp[3] || !A.gather[0] || !A.gather[1] || !A.blurp[0] || !A.blurp[1]) {
         rt_log("vk: ambient occlusion off: its compute pipelines could not be created");
         return 0;
     }
@@ -410,6 +418,14 @@ static VkPipeline apply_pipeline(VkFormat fmt, int debug) {
 // device is idle).
 static void free_images(int deferred) {
     VkCtx *c = vk_ctx();
+    for (uint32_t k = 0; k < Z_LEVELS; k++) {
+        if (A.z_mip[k] && A.z_mip[k] != A.im[0].view) {
+            if (deferred) vk_defer_view(A.z_mip[k]);
+            else vkDestroyImageView(c->device, A.z_mip[k], NULL);
+        }
+        A.z_mip[k] = VK_NULL_HANDLE;
+    }
+    A.z_levels = 0;
     for (int i = 0; i < N_IM; i++) {
         if (deferred) {
             vk_defer_view(A.im[i].view);
@@ -420,21 +436,26 @@ static void free_images(int deferred) {
         }
         A.im[i].img = VK_NULL_HANDLE, A.im[i].view = VK_NULL_HANDLE, A.im[i].mem = NULL;
     }
-    int two = A.src_view0 && A.src_view0 != A.src_view;
+    for (uint32_t k = 0; k < SRC_LEVELS; k++) {
+        if (A.src_mip[k] && A.src_mip[k] != A.src_view) {
+            if (deferred) vk_defer_view(A.src_mip[k]);
+            else vkDestroyImageView(c->device, A.src_mip[k], NULL);
+        }
+        A.src_mip[k] = VK_NULL_HANDLE;
+    }
     if (deferred) {
-        if (two) vk_defer_view(A.src_view0);
         vk_defer_view(A.src_view);
         if (A.src) vk_defer_image(A.src, A.src_mem);
     } else {
-        if (two) vkDestroyImageView(c->device, A.src_view0, NULL);
         if (A.src_view) vkDestroyImageView(c->device, A.src_view, NULL);
         if (A.src) vmaDestroyImage(c->vma, A.src, A.src_mem);
     }
-    A.src = VK_NULL_HANDLE, A.src_view = A.src_view0 = VK_NULL_HANDLE, A.src_mem = NULL;
+    A.src = VK_NULL_HANDLE, A.src_view = VK_NULL_HANDLE, A.src_mem = NULL;
+    A.src_levels = 0;
     A.iw = A.ih = 0;
 }
 
-// The light sent out for an occlusion of w x h: 2x2 occlusion texels a texel, with coarser levels.
+// The light sent out for an occlusion of w x h: 2x2 occlusion texels a texel, with coarser levels built on compute.
 static int ensure_src(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     VkCtx *c = vk_ctx();
     uint32_t sw = (w + 1) / 2, sh = (h + 1) / 2, lv = 1;
@@ -443,8 +464,7 @@ static int ensure_src(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
                             .format = K_FORMAT, .extent = {sw, sh, 1}, .mipLevels = lv, .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     if (vmaCreateImage(c->vma, &ii, &ai, &A.src, &A.src_mem, NULL) != VK_SUCCESS) {
@@ -459,17 +479,23 @@ static int ensure_src(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         free_images(1);
         return 0;
     }
-    A.src_view0 = A.src_view;
-    vi.subresourceRange.levelCount = 1;
-    if (lv > 1 && vkCreateImageView(c->device, &vi, NULL, &A.src_view0) != VK_SUCCESS) {
-        A.src_view0 = A.src_view;
-        free_images(1);
-        return 0;
+    if (lv == 1) {
+        A.src_mip[0] = A.src_view;
+    } else {
+        vi.subresourceRange.levelCount = 1;
+        for (uint32_t k = 0; k < lv; k++) {
+            vi.subresourceRange.baseMipLevel = k;
+            if (vkCreateImageView(c->device, &vi, NULL, &A.src_mip[k]) != VK_SUCCESS) {
+                A.src_mip[k] = VK_NULL_HANDLE;
+                free_images(1);
+                return 0;
+            }
+        }
     }
     VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                 .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = A.src,
@@ -487,14 +513,17 @@ static int ensure_images(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     VkCtx *c = vk_ctx();
     if (A.im[0].img) free_images(1);
     if (!ensure_src(cb, w, h)) return 0;
+    uint32_t zlv = 1;
+    while (zlv < Z_LEVELS && (w >> zlv) >= 4 && (h >> zlv) >= 4) zlv++;
+    A.z_levels = zlv;
     VkImageMemoryBarrier2 ib[N_IM];
     for (int i = 0; i < N_IM; i++) {
         int one = i >= 3, cube = i == 4;
-        uint32_t layers = cube ? 6 : 1;
+        uint32_t layers = cube ? 6 : 1, mips = i == 0 ? zlv : 1;
         VkFormat f = cube ? VK_FORMAT_R8G8B8A8_UNORM : i == 0 || i == 3 ? Z_FORMAT : K_FORMAT;
         VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                 .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = f, .extent = {one ? 1 : w, one ? 1 : h, 1}, .mipLevels = 1,
+                                .format = f, .extent = {one ? 1 : w, one ? 1 : h, 1}, .mipLevels = mips,
                                 .arrayLayers = layers, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = cube ? VK_IMAGE_USAGE_SAMPLED_BIT
@@ -508,26 +537,61 @@ static int ensure_images(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         }
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = A.im[i].img,
                                     .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, .format = f,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers}};
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers}};
         if (vkCreateImageView(c->device, &vi, NULL, &A.im[i].view) != VK_SUCCESS) {
             A.im[i].view = VK_NULL_HANDLE;
             free_images(1);
             return 0;
         }
+        if (i == 0) {
+            if (zlv == 1) {
+                A.z_mip[0] = A.im[0].view;
+            } else {
+                vi.subresourceRange.levelCount = 1;
+                for (uint32_t k = 0; k < zlv; k++) {
+                    vi.subresourceRange.baseMipLevel = k;
+                    if (vkCreateImageView(c->device, &vi, NULL, &A.z_mip[k]) != VK_SUCCESS) {
+                        A.z_mip[k] = VK_NULL_HANDLE;
+                        free_images(1);
+                        return 0;
+                    }
+                }
+            }
+        }
         ib[i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                                         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = A.im[i].img,
-                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers}};
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers}};
     }
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = N_IM,
                            .pImageMemoryBarriers = ib};
     vkCmdPipelineBarrier2(cb, &di);
     A.iw = w, A.ih = h;
     return 1;
+}
+
+static void comp_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+static void comp_to_frag_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                           .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
 }
 
 static void full_barrier(VkCommandBuffer cb) {
@@ -538,22 +602,6 @@ static void full_barrier(VkCommandBuffer cb) {
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &di);
-}
-
-// The coarser levels of the light sent out, each the average of the one before.
-static void src_levels(VkCommandBuffer cb) {
-    uint32_t w = (A.iw + 1) / 2, h = (A.ih + 1) / 2;
-    for (uint32_t i = 1; i < A.src_levels; i++) {
-        int32_t sw = (int32_t)(w >> (i - 1)), sh = (int32_t)(h >> (i - 1)), dw = (int32_t)(w >> i),
-                dh = (int32_t)(h >> i);
-        VkImageBlit b = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1},
-                         .srcOffsets = {{0, 0, 0}, {sw > 0 ? sw : 1, sh > 0 ? sh : 1, 1}},
-                         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1},
-                         .dstOffsets = {{0, 0, 0}, {dw > 0 ? dw : 1, dh > 0 ? dh : 1, 1}}};
-        vkCmdBlitImage(cb, A.src, VK_IMAGE_LAYOUT_GENERAL, A.src, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
-                       VK_FILTER_LINEAR);
-        full_barrier(cb);
-    }
 }
 
 // 4x4 inverse by Gauss-Jordan with partial pivoting, row-major, in double precision. 0: singular.
@@ -674,25 +722,6 @@ static int plain_perspective(const double p[16]) {
 }
 
 // ---------------------------------------------------------------- the pass
-// One compute step: src sampled at binding 0, dst written at binding 1, gx x gy groups. AC_GPU_PASSES times the steps
-// on rows of their own (ao, step n): a step with n 0 counts with the next.
-static void step(VkExec *ex, int n, VkPipeline pipe, VkDescriptorImageInfo src, VkImageView dst, const void *pc,
-                 uint32_t pc_size, uint32_t gx, uint32_t gy) {
-    VkCommandBuffer cb = ex->cb;
-    VkDescriptorImageInfo oi = {VK_NULL_HANDLE, dst, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wc[2] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &src},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &oi}};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.lay_c, 0, 2, wc);
-    if (pc_size) vkCmdPushConstants(cb, A.lay_c, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
-    vkCmdDispatch(cb, gx, gy, 1);
-    full_barrier(cb);
-    if (n && vk_gpuprof_on()) vk_gpuprof_mark(ex, 6, (uint64_t)n);
-}
-
 // ao_blur.comp's constants (ao_src.comp reads the same).
 typedef struct {
     float glow[4], curve[4], ndc_to_view[4], size[4], world[3][4], fog[4];
@@ -702,16 +731,23 @@ typedef struct {
     {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b, .descriptorCount = 1, .descriptorType = t, \
      .pImageInfo = info}
 
-// One compute step of gx x gy groups through lay_b; n as for step.
-static void dispatch(VkExec *ex, int n, VkPipeline pipe, const VkWriteDescriptorSet *w, uint32_t nw, const void *pc,
-                     uint32_t pc_size, uint32_t gx, uint32_t gy) {
+// One compute step of gx x gy groups through an arbitrary compute pipeline layout.
+static void dispatch_lay(VkExec *ex, int n, VkPipeline pipe, VkPipelineLayout lay, const VkWriteDescriptorSet *w,
+                         uint32_t nw, const void *pc, uint32_t pc_size, uint32_t gx, uint32_t gy, int bar) {
     VkCommandBuffer cb = ex->cb;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.lay_b, 0, nw, w);
-    vkCmdPushConstants(cb, A.lay_b, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
+    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, nw, w);
+    if (pc_size) vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
     vkCmdDispatch(cb, gx, gy, 1);
-    full_barrier(cb);
+    if (bar == 1) comp_barrier(cb);
+    else if (bar == 2) comp_to_frag_barrier(cb);
     if (n && vk_gpuprof_on()) vk_gpuprof_mark(ex, 6, (uint64_t)n);
+}
+
+// One compute step of gx x gy groups through lay_b with a compute-to-compute barrier; n as for AC_GPU_PASSES.
+static void dispatch(VkExec *ex, int n, VkPipeline pipe, const VkWriteDescriptorSet *w, uint32_t nw, const void *pc,
+                     uint32_t pc_size, uint32_t gx, uint32_t gy) {
+    dispatch_lay(ex, n, pipe, A.lay_b, w, nw, pc, pc_size, gx, gy, 1);
 }
 
 // What vk_rc.c borrows (vk_rc.h).
@@ -775,14 +811,18 @@ static void run(VkExec *ex) {
     }
     A.light_state = lit + 1;
     float depth_mode = nvn_depth_minus_w() ? 1.0f : 0.0f;
-    struct { float inv2[4], inv3[4], size[4]; } pz = {.size = {(float)w, (float)h, depth_mode, (float)sc}};
+    struct { float inv2[4], inv3[4], size[4], extra[4]; } pz = {
+        .size = {(float)w, (float)h, depth_mode, (float)sc},
+        .extra = {1.0f / (float)w, 1.0f / (float)h, (float)A.z_levels, 0}};
     for (int i = 0; i < 4; i++) pz.inv2[i] = (float)inv[8 + i], pz.inv3[i] = (float)inv[12 + i];
     // ao.comp's constants. Clip x = p00 x + p02 z and clip w = p32 z give view x = z (ndc.x p32 / p00 - p02 / p00); y
-    // alike. Pixels per unit at view z: |p11| (half height / 2) / |p32 z|.
+    // alike. Fold window -> ndc -> view into linear FMA coefficients for ao.comp.
     double ws = pj[14];
-    struct { float ndc_to_view[4], size[4], radius[4], steps[4], lit[4], world[3][4]; } pa = {
-        {(float)(ws / pj[0]), (float)(-pj[2] / pj[0]), (float)(ws / pj[5]), (float)(-pj[6] / pj[5])},
-        {(float)hw, (float)hh, (float)(fabs(pj[5]) * hh / (fabs(pj[0]) * hw)), 0},
+    float n2v[4] = {(float)(ws / pj[0]), (float)(-pj[2] / pj[0]), (float)(ws / pj[5]), (float)(-pj[6] / pj[5])};
+    float aspect = (float)(fabs(pj[5]) * hh / (fabs(pj[0]) * hw));
+    struct { float win_to_view[4], size[4], radius[4], steps[4], lit[4], world[3][4]; } pa = {
+        {2.0f * n2v[0] / (float)hw, -2.0f * n2v[2] / (float)hh, n2v[1] - n2v[0], n2v[3] + n2v[2]},
+        {(float)hw, (float)hh, 1.0f / aspect, (float)(A.z_levels - 1)},
         {AO_RADIUS, (float)(fabs(pj[5]) * 0.5 * hh / fabs(ws)), (float)hh / AO_REACH, AO_FADE},
         {A.level >= 2 ? 3.0f : 2.0f, A.level >= 2 ? 5.0f : 4.0f, AO_THIN, 0},
         {gm.factor, (float)(A.src_levels - 1), AO_CREDIT_LO, 1.0f / (AO_CREDIT_HI - AO_CREDIT_LO)}};
@@ -792,7 +832,7 @@ static void run(VkExec *ex) {
     BlurPush pb = {.glow = {(float)sc, AO_GLOW_LO, AO_GLOW_HI, fog ? 1.0f : 0.0f},
                    .curve = {AO_OPEN, AO_POWER, A.debug == 2 ? 2.0f : AO_MULTIBOUNCE, gm.factor},
                    .size = {(float)w, (float)h, fog ? fog->block[17] : 0, fog ? fog->block[18] : 1.0f}};
-    memcpy(pb.ndc_to_view, pa.ndc_to_view, sizeof pb.ndc_to_view);
+    memcpy(pb.ndc_to_view, n2v, sizeof pb.ndc_to_view);
     memcpy(pb.world, pa.world, sizeof pb.world);
     if (fog) memcpy(pb.fog, fog->block + 8, sizeof pb.fog);
     int fog_state = fog ? 1 : 2;
@@ -809,23 +849,50 @@ static void run(VkExec *ex) {
                           z_in = {A.nearest, A.im[0].view, VK_IMAGE_LAYOUT_GENERAL},
                           light_in = {A.linear, cv, VK_IMAGE_LAYOUT_GENERAL},
                           mean_in = {A.nearest, A.im[3].view, VK_IMAGE_LAYOUT_GENERAL},
+                          mean_out = {VK_NULL_HANDLE, A.im[3].view, VK_IMAGE_LAYOUT_GENERAL},
                           fog_in = {A.linear, fog ? fog_view : A.im[4].view, VK_IMAGE_LAYOUT_GENERAL},
                           amb_in = {A.linear, lit ? gm.amb : A.im[4].view, VK_IMAGE_LAYOUT_GENERAL},
-                          src_out = {VK_NULL_HANDLE, A.src_view0, VK_IMAGE_LAYOUT_GENERAL},
                           src_in = {A.trilinear, A.src_view, VK_IMAGE_LAYOUT_GENERAL},
                           occ_out = {VK_NULL_HANDLE, A.im[1].view, VK_IMAGE_LAYOUT_GENERAL},
                           occ_in = {A.nearest, A.im[1].view, VK_IMAGE_LAYOUT_GENERAL},
                           k_out = {VK_NULL_HANDLE, A.im[2].view, VK_IMAGE_LAYOUT_GENERAL},
                           a2_in = {A.nearest, A.im[2].view, VK_IMAGE_LAYOUT_GENERAL};
-    // 1: view z at the occlusion's resolution
-    step(ex, 1, A.comp[0], depth_in, A.im[0].view, &pz, sizeof pz, gx, gy);
-    // 5: the light each surface sends out, and its coarser levels
+    VkDescriptorImageInfo zm[Z_LEVELS];
+    for (uint32_t k = 0; k < Z_LEVELS; k++)
+        zm[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, k < A.z_levels ? A.z_mip[k] : A.z_mip[0], VK_IMAGE_LAYOUT_GENERAL};
+    // 1: view z and its 4-level depth-aware MIP pyramid in one dispatch; when !lit, overlap ao_meter with ao_prep
+    if (!lit) {
+        VkWriteDescriptorSet wm[2] = {W_IMG(0, S, &light_in), W_IMG(1, I, &mean_out)};
+        dispatch_lay(ex, 0, A.comp[1], A.lay_c, wm, 2, NULL, 0, 1, 1, 0);
+    }
+    VkWriteDescriptorSet wp[5] = {W_IMG(0, S, &depth_in), W_IMG(1, I, &zm[0]), W_IMG(2, I, &zm[1]), W_IMG(3, I, &zm[2]),
+                                  W_IMG(4, I, &zm[3])};
+    dispatch_lay(ex, 1, A.comp[0], A.lay_prep, wp, 5, &pz, sizeof pz, (hw + 15) / 16, (hh + 15) / 16, 1);
+    // 5: the light each surface sends out (levels 0..3 in one dispatch, tail levels 4..5 in one tiny compute dispatch)
     if (lit) {
-        VkWriteDescriptorSet wsrc[4] = {W_IMG(0, S, &z_in), W_IMG(1, I, &src_out), W_IMG(2, S, &light_in),
-                                        W_IMG(4, S, &fog_in)};
-        dispatch(ex, 0, A.comp[2], wsrc, 4, &pb, sizeof pb, ((hw + 1) / 2 + 7) / 8, ((hh + 1) / 2 + 7) / 8);
-        src_levels(cb);
-        if (vk_gpuprof_on()) vk_gpuprof_mark(ex, 6, 5);
+        uint32_t sw = (hw + 1) / 2, sh = (hh + 1) / 2;
+        BlurPush psrc = pb;
+        psrc.curve[0] = (float)A.src_levels;
+        VkDescriptorImageInfo sm[4];
+        for (uint32_t k = 0; k < 4; k++)
+            sm[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, k < A.src_levels ? A.src_mip[k] : A.src_mip[0],
+                                            VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wsrc[7] = {W_IMG(0, S, &z_in), W_IMG(1, S, &light_in), W_IMG(2, S, &fog_in),
+                                        W_IMG(3, I, &sm[0]), W_IMG(4, I, &sm[1]), W_IMG(5, I, &sm[2]), W_IMG(6, I, &sm[3])};
+        dispatch_lay(ex, A.src_levels > 4 ? 0 : 5, A.comp[2], A.lay_src, wsrc, 7, &psrc, sizeof psrc,
+                     (sw + 7) / 8, (sh + 7) / 8, 1);
+        if (A.src_levels > 4) {
+            int32_t m4w = (int32_t)(sw >> 4), m4h = (int32_t)(sh >> 4);
+            int32_t m5w = A.src_levels > 5 ? (int32_t)(sw >> 5) : 0, m5h = A.src_levels > 5 ? (int32_t)(sh >> 5) : 0;
+            int32_t pm[4] = {m4w, m4h, m5w, m5h};
+            VkDescriptorImageInfo m3_in = {A.linear, A.src_mip[3], VK_IMAGE_LAYOUT_GENERAL},
+                                  m4_out = {VK_NULL_HANDLE, A.src_mip[4], VK_IMAGE_LAYOUT_GENERAL},
+                                  m5_out = {VK_NULL_HANDLE, A.src_levels > 5 ? A.src_mip[5] : A.src_mip[4],
+                                            VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wmip[3] = {W_IMG(0, S, &m3_in), W_IMG(1, I, &m4_out), W_IMG(2, I, &m5_out)};
+            dispatch_lay(ex, 5, A.comp[3], A.lay_mip, wmip, 3, pm, sizeof pm, ((uint32_t)m4w + 7) / 8,
+                         ((uint32_t)m4h + 7) / 8, 1);
+        }
     }
     // 2: the occlusion (without the ambient light, src_tex and amb_tex are not read)
     VkWriteDescriptorSet wg[4] = {W_IMG(0, S, &z_in), W_IMG(1, I, &occ_out), W_IMG(2, S, lit ? &src_in : &z_in),
@@ -847,10 +914,10 @@ static void run(VkExec *ex) {
         if (lit) {
             rin = (RcInputs){.lay = A.lay_b, .nearest = A.nearest, .linear = A.linear, .trilinear = A.trilinear,
                              .z = A.im[0].view, .src = A.src_view, .amb = gm.amb, .w = hw, .h = hh,
-                             .src_levels = A.src_levels, .aspect = pa.size[2], .amb_factor = gm.factor,
+                             .src_levels = A.src_levels, .aspect = aspect, .amb_factor = gm.factor,
                              .light = A.rc_light, .temporal = A.rc_temporal,
                              .focal = (float)fabs(pj[5])};
-            memcpy(rin.ndc_to_view, pa.ndc_to_view, sizeof rin.ndc_to_view);
+            memcpy(rin.ndc_to_view, n2v, sizeof rin.ndc_to_view);
             memcpy(rin.world, pa.world, sizeof rin.world);
             for (int r = 0; r < 3; r++)   // world to view: rows 0-2 of the camera block
                 for (int k = 0; k < 4; k++) rin.view[r][k] = cam[4 * r + k];
@@ -867,19 +934,21 @@ static void run(VkExec *ex) {
         pb.world[1][3] = rc_cap, pb.world[2][3] = strength;
         rc_cap *= strength;
     }
-    // 3: without the ambient light, the light's typical brightness (to let go of what glows); then the pattern
-    // averaged out and the factor on the light, into image 2
-    if (!lit) step(ex, 0, A.comp[1], light_in, A.im[3].view, NULL, 0, 1, 1);
+    // 3: the 4x4 pattern averaged out and the factor on the light, into image 2
     VkWriteDescriptorSet wb[6] = {W_IMG(0, S, &occ_in), W_IMG(1, I, &k_out),   W_IMG(2, S, &light_in),
                                   W_IMG(3, S, &g_in),   W_IMG(4, S, &fog_in), W_IMG(5, S, &amb_in)};
-    dispatch(ex, 3, A.blurp[lit], wb, 6, &pb, sizeof pb, gx, gy);
-    if (rc_shown) vk_rc_show(ex, &rin, A.im[2].view);
+    dispatch_lay(ex, 3, A.blurp[lit], A.lay_b, wb, 6, &pb, sizeof pb, gx, gy, rc_shown ? 1 : 2);
+    if (rc_shown) {
+        vk_rc_show(ex, &rin, A.im[2].view);
+        comp_to_frag_barrier(cb);
+    }
     // 4: scaled up and onto the light target
     if (rc_shown) ap = ap_view;
     struct { float inv2[4], inv3[4], size[4], mode[4]; } pf;
-    memcpy(&pf, &pz, sizeof pz);
-    pf.size[3] = 0;
-    pf.mode[0] = A.debug == 1 || rc_shown ? 1.0f : 0.0f, pf.mode[1] = rc_cap, pf.mode[2] = (float)sc;
+    memcpy(pf.inv2, pz.inv2, sizeof pf.inv2);
+    memcpy(pf.inv3, pz.inv3, sizeof pf.inv3);
+    pf.size[0] = 1.0f / (float)w, pf.size[1] = 1.0f / (float)h, pf.size[2] = depth_mode, pf.size[3] = 0;
+    pf.mode[0] = A.debug == 1 || rc_shown ? 1.0f : 0.0f, pf.mode[1] = rc_cap, pf.mode[2] = 1.0f / (float)sc;
     pf.mode[3] = rc_cap > 0 ? pb.glow[2] : 0;   // ao_apply.frag: its wider search within the bounce's fade distance
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = cv,
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
@@ -1014,7 +1083,7 @@ void vk_ao_release(void) {
     vk_rc_release();
     free_images(0);
     for (int i = 0; i < A.napply; i++) vkDestroyPipeline(d, A.apply[i].p, NULL);
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         if (A.comp[i]) vkDestroyPipeline(d, A.comp[i], NULL);
     for (int i = 0; i < 2; i++) {
         if (A.gather[i]) vkDestroyPipeline(d, A.gather[i], NULL);
@@ -1022,7 +1091,13 @@ void vk_ao_release(void) {
     }
     if (A.trilinear) vkDestroySampler(d, A.trilinear, NULL);
     if (A.lay_c) vkDestroyPipelineLayout(d, A.lay_c, NULL);
+    if (A.lay_prep) vkDestroyPipelineLayout(d, A.lay_prep, NULL);
+    if (A.lay_src) vkDestroyPipelineLayout(d, A.lay_src, NULL);
+    if (A.lay_mip) vkDestroyPipelineLayout(d, A.lay_mip, NULL);
     if (A.lay_b) vkDestroyPipelineLayout(d, A.lay_b, NULL);
+    if (A.dsl_prep) vkDestroyDescriptorSetLayout(d, A.dsl_prep, NULL);
+    if (A.dsl_src) vkDestroyDescriptorSetLayout(d, A.dsl_src, NULL);
+    if (A.dsl_mip) vkDestroyDescriptorSetLayout(d, A.dsl_mip, NULL);
     if (A.dsl_b) vkDestroyDescriptorSetLayout(d, A.dsl_b, NULL);
     if (A.linear) vkDestroySampler(d, A.linear, NULL);
     if (A.lay_a) vkDestroyPipelineLayout(d, A.lay_a, NULL);

@@ -1,63 +1,99 @@
 #version 450
-// Ambient occlusion (runtime/vk_ao.c run): the light the surfaces send out, level 0 of the image ao.comp reads where a
-// surface hides part of another's sky. One texel stands for 2x2 occlusion texels: the light target's average over
-// their pixels (one bilinear tap in the middle of each occlusion texel's pixels), with the game's fog taken out
-// (ao_blur.comp has the formula): the fog is light scattered in front of the surface, which the surface does not send
-// to its neighbours. An occlusion texel of sky (view z 0) counts as dark: the sky's light is the ambient light the
-// occlusion takes away, and it must not leak into the roofs' edges. The fog is computed once, at the middle of the
-// texel with the mean view z of its surfaces.
-// The light target holds the opaque surfaces only when the occlusion runs: what the game draws afterwards (transparent
-// signs, neon tubes, LED panels) sends no light here.
+// Ambient occlusion (runtime/vk_ao.c run): the light the surfaces send out, levels 0..3 of the image ao.comp reads
+// where a surface hides part of another's sky. One level-0 texel stands for 2x2 occlusion texels: the light target's
+// average over their pixels (one bilinear tap in the middle of each occlusion texel's pixels), with the game's fog
+// taken out (ao_blur.comp has the formula). Levels 1..3 are downsampled in shared memory in the same dispatch,
+// avoiding vkCmdBlitImage and compute<->transfer pipeline switches.
 // Out: .rgb the light, .a the texel's mean view z (0 sky).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D z_tex;       // view z at the occlusion's resolution (ao_prep.comp)
-layout(binding = 1, rgba16f) uniform writeonly image2D src_out;
-layout(binding = 2) uniform sampler2D light_tex;   // bilinear
-layout(binding = 4) uniform samplerCube fog_tex;   // the game's fog cube map; a stand-in without fog
-layout(push_constant) uniform P {  // ao_blur.comp's constants
+layout(binding = 1) uniform sampler2D light_tex;   // bilinear
+layout(binding = 2) uniform samplerCube fog_tex;   // the game's fog cube map; a stand-in without fog
+layout(binding = 3, rgba16f) uniform writeonly image2D src_mip0;
+layout(binding = 4, rgba16f) uniform writeonly image2D src_mip1;
+layout(binding = 5, rgba16f) uniform writeonly image2D src_mip2;
+layout(binding = 6, rgba16f) uniform writeonly image2D src_mip3;
+layout(push_constant) uniform P {  // ao_blur.comp's constants (curve.x carries src_levels here)
     vec4 glow;          // x: light-target pixels per occlusion texel; w: 1 with the game's fog known
-    vec4 curve;
+    vec4 curve;         // x: src_levels (1..6)
     vec4 ndc_to_view;   // view x = z * (ndc.x * a + b), view y = z * (ndc.y * c + d)
     vec4 size;          // light target width, height, the fog's luminance threshold, its factor on bright surfaces
     vec4 world0, world1, world2;   // .xyz: the rows of the view-to-world rotation
     vec4 fog;           // start, 1 / range, exponent, colour scale
 } pc;
 
+shared vec4 s_src[8][8];
+
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy), sz = imageSize(src_out);
-    if (p.x >= sz.x || p.y >= sz.y) return;
-    ivec2 zs = textureSize(z_tex, 0);
-    vec3 c = vec3(0.0);
-    float zsum = 0.0, n = 0.0;
-    for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 2; i++) {
-            ivec2 t = min(p * 2 + ivec2(i, j), zs - 1);
-            float tz = texelFetch(z_tex, t, 0).r;
-            if (tz == 0.0) continue;
-            c += textureLod(light_tex, (vec2(t) + 0.5) * pc.glow.x / pc.size.xy, 0.0).rgb;
-            zsum += tz;
-            n += 1.0;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), sz = imageSize(src_mip0);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    int levels = int(pc.curve.x);
+
+    vec4 out0 = vec4(0.0);
+    if (p.x < sz.x && p.y < sz.y) {
+        ivec2 zs = textureSize(z_tex, 0);
+        vec2 inv_size = 1.0 / pc.size.xy;
+        vec3 c = vec3(0.0);
+        float zsum = 0.0, n = 0.0;
+        for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 2; i++) {
+                ivec2 t = min(p * 2 + ivec2(i, j), zs - 1);
+                float tz = texelFetch(z_tex, t, 0).r;
+                if (tz == 0.0) continue;
+                c += textureLod(light_tex, (vec2(t) + 0.5) * pc.glow.x * inv_size, 0.0).rgb;
+                zsum += tz;
+                n += 1.0;
+            }
+        if (n > 0.0) {
+            float z = zsum / n;
+            c /= n;
+            if (pc.glow.w > 0.5) {
+                vec2 win = (vec2(p) * 2.0 + 1.0) * pc.glow.x;   // the middle of the texel, in light-target pixels
+                vec2 ndc = vec2(win.x * inv_size.x * 2.0 - 1.0, 1.0 - win.y * inv_size.y * 2.0);
+                vec3 pv = z * vec3(ndc.x * pc.ndc_to_view.x + pc.ndc_to_view.y,
+                                   ndc.y * pc.ndc_to_view.z + pc.ndc_to_view.w, 1.0);
+                vec3 dir = vec3(dot(pc.world0.xyz, pv), dot(pc.world1.xyz, pv), dot(pc.world2.xyz, pv));
+                vec4 cube = textureLod(fog_tex, dir, 0.0);
+                vec3 colour = cube.rgb * pc.fog.w;
+                float f = clamp(pow(clamp((length(pv) - pc.fog.x) * pc.fog.y, 0.0, 1.0), pc.fog.z) * cube.a, 0.0, 1.0);
+                if (pc.size.w != 1.0) {
+                    vec3 lit = max(c - colour * f, 0.0) / max(1.0 - f, 1e-3);
+                    float h = clamp(dot(lit, vec3(0.2989, 0.587, 0.114)) - pc.size.z, 0.0, 1.0);
+                    f = clamp(f * (1.0 + h * (pc.size.w - 1.0)), 0.0, 1.0);
+                }
+                c = max(c - colour * f, 0.0);
+            }
+            out0 = vec4(min(c * (n * 0.25), vec3(4096.0)), z);
         }
-    if (n == 0.0) {
-        imageStore(src_out, p, vec4(0.0));
-        return;
+        imageStore(src_mip0, p, out0);
     }
-    float z = zsum / n;
-    c /= n;
-    if (pc.glow.w > 0.5) {
-        vec2 win = (vec2(p) * 2.0 + 1.0) * pc.glow.x;   // the middle of the texel, in light-target pixels
-        vec2 ndc = vec2(win.x / pc.size.x * 2.0 - 1.0, 1.0 - win.y / pc.size.y * 2.0);
-        vec3 pv = z * vec3(ndc.x * pc.ndc_to_view.x + pc.ndc_to_view.y, ndc.y * pc.ndc_to_view.z + pc.ndc_to_view.w, 1.0);
-        vec3 dir = vec3(dot(pc.world0.xyz, pv), dot(pc.world1.xyz, pv), dot(pc.world2.xyz, pv));
-        vec4 cube = textureLod(fog_tex, dir, 0.0);
-        vec3 colour = cube.rgb * pc.fog.w;
-        float f = clamp(pow(clamp((length(pv) - pc.fog.x) * pc.fog.y, 0.0, 1.0), pc.fog.z) * cube.a, 0.0, 1.0);
-        if (pc.size.w != 1.0) {
-            vec3 lit = max(c - colour * f, 0.0) / max(1.0 - f, 1e-3);
-            float h = clamp(dot(lit, vec3(0.2989, 0.587, 0.114)) - pc.size.z, 0.0, 1.0);
-            f = clamp(f * (1.0 + h * (pc.size.w - 1.0)), 0.0, 1.0);
-        }
-        c = max(c - colour * f, 0.0);
+    s_src[lid.y][lid.x] = out0;
+    barrier();
+
+    if (levels > 1 && (lid.x & 1) == 0 && (lid.y & 1) == 0) {
+        vec4 v1 = 0.25 * (s_src[lid.y][lid.x] + s_src[lid.y][lid.x + 1] +
+                          s_src[lid.y + 1][lid.x] + s_src[lid.y + 1][lid.x + 1]);
+        ivec2 p1 = wg * 4 + (lid >> 1);
+        ivec2 m1 = sz >> 1;
+        if (p1.x < m1.x && p1.y < m1.y) imageStore(src_mip1, p1, v1);
+        s_src[lid.y][lid.x] = v1;
     }
-    imageStore(src_out, p, vec4(min(c * (n * 0.25), vec3(4096.0)), z));
+    barrier();
+
+    if (levels > 2 && (lid.x & 3) == 0 && (lid.y & 3) == 0) {
+        vec4 v2 = 0.25 * (s_src[lid.y][lid.x] + s_src[lid.y][lid.x + 2] +
+                          s_src[lid.y + 2][lid.x] + s_src[lid.y + 2][lid.x + 2]);
+        ivec2 p2 = wg * 2 + (lid >> 2);
+        ivec2 m2 = sz >> 2;
+        if (p2.x < m2.x && p2.y < m2.y) imageStore(src_mip2, p2, v2);
+        s_src[lid.y][lid.x] = v2;
+    }
+    barrier();
+
+    if (levels > 3 && lid.x == 0 && lid.y == 0) {
+        vec4 v3 = 0.25 * (s_src[0][0] + s_src[0][4] + s_src[4][0] + s_src[4][4]);
+        ivec2 m3 = sz >> 3;
+        if (wg.x < m3.x && wg.y < m3.y) imageStore(src_mip3, wg, v3);
+    }
 }

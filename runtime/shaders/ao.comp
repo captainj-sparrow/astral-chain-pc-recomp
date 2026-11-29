@@ -1,56 +1,42 @@
 #version 450
-// Ambient occlusion, second step (runtime/vk_ao.c run), at the occlusion's resolution (the target's or half of it). Each texel's view-space position comes
-// from ao_prep.comp's z and the projection's scales (a perspective projection: clip w is a multiple of view z, and x and
-// y depend on their own coordinate and z alone, which vk_ao.c checks); the normal from the nearer of its z neighbours
-// on each axis. The horizon is then searched along a few screen directions (slices): in each slice, the highest point
-// seen above the surface on either side, within a world-space radius, bounds the visible arc, and the cosine-weighted
-// visible part of the hemisphere is integrated in closed form over the arc between the two horizons and the normal
-// projected into the slice (horizon-based ambient occlusion, after Jimenez et al. 2016, "Practical Real-Time
-// Strategies for Accurate Indirect Occlusion"). Slice angles and step offsets follow a 4x4 pattern that ao_blur.comp
-// averages out. The pattern stays put from frame to frame, with a temporal upscaler too (vk_ao.c has the measurement).
-// Output: .rgb the visibility per colour channel (1 open, 0 enclosed), .a the texel's view z (0 sky) for the
-// depth-aware blur and upsampling.
-//
-// LIT (a specialization constant: the frame's ambient light is known, vk_ao.c frame_light): the light of what hides
-// counts. On each side of a slice the arc between the tangent plane and the horizon is hidden, and the texel sees the
-// surfaces that raised the horizon there instead. The arc's cosine-weighted share (the same closed form, taken
-// between the two angles) is given back in proportion to those surfaces' light over the game's ambient light along
-// the texel's normal, per colour channel and at most whole: next to a lit sign the arc the sign hides keeps its
-// light, and no arc ever counts for more than the open sky it replaced (the light per arc after Mayaux 2018,
-// "Horizon-Based Indirect Lighting"). The light is one read of ao_src.comp's image per side, two thirds of the way to
-// the sample that set the horizon, at the level whose texels span the last two thirds of that way: what stands
-// between the texel and its horizon, without the texel's own light. A read per sample that raises the horizon gave
-// the same picture for 0.16 ms more on a 1472x828 scene (Arc 140T). The light counts from pc.lit.z times the ambient
-// light up (an obstacle lit by the same sky is seen from its lit side here, not from the side the texel faces, and
-// gave back most of every contact) and whole 1 / pc.lit.w later.
-// Without LIT the three channels hold the same visibility, and src_tex and amb_tex are stand-ins.
+// Ambient occlusion, second step (runtime/vk_ao.c run), at the occlusion's resolution (the target's or half of it).
+// Horizon-based ambient occlusion (Jimenez et al. 2016) with optional horizon-based indirect lighting credit (LIT,
+// Mayaux 2018). Uses ao_prep.comp's depth-aware MIP pyramid for far horizon samples to keep scattered reads in L1
+// cache, pre-folded window-to-view linear coefficients, orthonormal slice projection, Eberly/Drobot minimax fast_acos,
+// and incremental slice rotation.
+// Output: .rgb the visibility per colour channel (1 open, 0 enclosed), .a the texel's view z (0 sky).
 layout(constant_id = 0) const bool LIT = false;
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(binding = 0) uniform sampler2D z_tex;
+layout(binding = 0) uniform sampler2D z_tex;       // view z with mips 0..max_z_mip (ao_prep.comp)
 layout(binding = 1, rgba16f) uniform writeonly image2D ao_out;
 layout(binding = 2) uniform sampler2D src_tex;     // ao_src.comp's light with its levels, trilinear
 layout(binding = 3) uniform samplerCube amb_tex;   // one coarse level of the game's ambient cube map
 layout(push_constant) uniform P {
-    vec4 ndc_to_view;   // x = z * (ndc.x * a + b), y = z * (ndc.y * c + d)
-    vec4 size;          // width, height, how many times wider than tall a texel is in view space (1: square), 0
-    vec4 radius;        // world radius, pixels per unit at view distance 1, largest radius in pixels,
-                        // fade distance
+    vec4 win_to_view;   // view.xy = z * (win * .xy + .zw)
+    vec4 size;          // width, height, 1 / aspect (view-space height/width of a texel), max_z_mip
+    vec4 radius;        // world radius, pixels per unit at view distance 1, largest radius in pixels, fade distance
     vec4 steps;         // slices, steps per side, thin (vk_ao.c AO_THIN), 0
-    vec4 lit;           // the ambient light's factor on amb_tex, src_tex's top level, the light over the ambient light
-                        // from which a hidden arc counts, and 1 / the span up to where it counts whole
+    vec4 lit;           // amb_factor, src_tex top level, credit_lo, 1 / (credit_hi - credit_lo)
     vec4 world0, world1, world2;   // .xyz: the rows of the view-to-world rotation
 } pc;
 
 const float PI = 3.14159265;
 
-vec3 pos_of(vec2 win, float z) {
-    vec2 ndc = vec2(win.x / pc.size.x * 2.0 - 1.0, 1.0 - win.y / pc.size.y * 2.0);
-    return z * vec3(ndc.x * pc.ndc_to_view.x + pc.ndc_to_view.y, ndc.y * pc.ndc_to_view.z + pc.ndc_to_view.w, 1.0);
+// Eberly / Drobot 3rd-degree minimax polynomial for acos(x), max error < 6.7e-5 rad.
+float fast_acos(float x) {
+    float ax = abs(x);
+    float r = ((-0.0187293 * ax + 0.0742610) * ax - 0.2121144) * ax + 1.5707288;
+    r *= sqrt(max(1.0 - ax, 0.0));
+    return x >= 0.0 ? r : PI - r;
 }
 
-float z_at(ivec2 q) { return texelFetch(z_tex, clamp(q, ivec2(0), ivec2(pc.size.xy) - 1), 0).r; }
+vec3 pos_of(vec2 win, float z) {
+    return z * vec3(win * pc.win_to_view.xy + pc.win_to_view.zw, 1.0);
+}
 
-vec3 pos_at(ivec2 q) { return pos_of(vec2(q) + 0.5, z_at(q)); }
+vec3 pos_at(ivec2 q, ivec2 lim) {
+    return pos_of(vec2(q) + 0.5, texelFetch(z_tex, clamp(q, ivec2(0), lim), 0).r);
+}
 
 // The nearer of two neighbour differences: across an edge the far side belongs to another surface.
 vec3 nearer(vec3 c, vec3 a, vec3 b) {
@@ -58,27 +44,25 @@ vec3 nearer(vec3 c, vec3 a, vec3 b) {
     return abs(da.z) < abs(db.z) ? da : db;
 }
 
-// The cosine-weighted share of a slice between the view direction and the angle h from it (n: the normal's angle).
-float arc(float h, float n, float cn, float sn) { return 0.25 * (-cos(2.0 * h - n) + cn + 2.0 * h * sn); }
-
 // The light of what hides an arc, as the share of the arc it gives back: one read of the light sent out two thirds of
-// the way to the sample that set the horizon (far: its offset in texels, .z its length; the image's level 0 holds 2x2
-// texels), over the ambient light.
-vec3 given_back(ivec2 p, vec3 far, vec3 inv_amb) {
-    vec2 uv = (vec2(p) + 0.5 + far.xy * (2.0 / 3.0)) / pc.size.xy;
-    vec3 ratio = textureLod(src_tex, uv, clamp(log2(max(far.z / 3.0, 1.0)), 0.0, pc.lit.y)).rgb * inv_amb;
+// the way to the sample that set the horizon, over the ambient light.
+vec3 given_back(vec2 p_center, vec2 inv_size, vec3 far, vec3 inv_amb) {
+    vec2 uv = (p_center + far.xy * (2.0 / 3.0)) * inv_size;
+    vec3 ratio = textureLod(src_tex, uv, clamp(log2(max(far.z * (1.0 / 3.0), 1.0)), 0.0, pc.lit.y)).rgb * inv_amb;
     return clamp((ratio - pc.lit.z) * pc.lit.w, 0.0, 1.0);
 }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
-    float z = z_at(p);
+    ivec2 isz = ivec2(pc.size.xy);
+    if (p.x >= isz.x || p.y >= isz.y) return;
+    float z = texelFetch(z_tex, p, 0).r;
     if (z == 0.0) {   // the sky
         imageStore(ao_out, p, vec4(1.0, 1.0, 1.0, 0.0));
         return;
     }
-    vec3 P = pos_of(vec2(p) + 0.5, z);
+    vec2 p_center = vec2(p) + 0.5;
+    vec3 P = pos_of(p_center, z);
     float dist = length(P);
     float fade = clamp(2.0 - 2.0 * dist / pc.radius.w, 0.0, 1.0);   // gone at the fade distance, full at half of it
     float r_px = min(pc.radius.x * pc.radius.y / abs(z), pc.radius.z);
@@ -87,17 +71,20 @@ void main() {
         return;
     }
     // the normal; window y down is view y up, so the y difference is taken top minus bottom
-    vec3 dx = nearer(P, pos_at(p - ivec2(1, 0)), pos_at(p + ivec2(1, 0)));
-    vec3 dy = nearer(P, pos_at(p + ivec2(0, 1)), pos_at(p - ivec2(0, 1)));
+    ivec2 lim = isz - 1;
+    vec3 dx = nearer(P, pos_at(p - ivec2(1, 0), lim), pos_at(p + ivec2(1, 0), lim));
+    vec3 dy = nearer(P, pos_at(p + ivec2(0, 1), lim), pos_at(p - ivec2(0, 1), lim));
     vec3 V = -P / dist;
     vec3 N = normalize(cross(dx, dy));
     if (dot(N, V) < 0.0) N = -N;
+    float nv = dot(N, V);
 
-    // 4x4 ordered pattern: slice turn and step offset per texel
-    const float bayer[16] = float[](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
-    float b = bayer[(p.y & 3) * 4 + (p.x & 3)];
-    float turn = (b + 0.5) / 16.0;
-    float jit = fract((b + 0.5) / 16.0 * 7.0);
+    // 4x4 ordered Bayer pattern via bitwise ops (exact match to 4x4 Bayer matrix)
+    uint bx = uint(p.x) & 3u, by = uint(p.y) & 3u;
+    uint bxor = bx ^ by;
+    float b = float(((bxor & 1u) << 3u) | ((by & 1u) << 2u) | (bxor & 2u) | ((by & 2u) >> 1u));
+    float turn = (b + 0.5) * (1.0 / 16.0);
+    float jit = fract(turn * 7.0);
 
     // one over the game's ambient light along the normal, the light an open arc stands for
     vec3 inv_amb = vec3(0.0);
@@ -107,68 +94,109 @@ void main() {
     }
 
     int slices = int(pc.steps.x), steps = int(pc.steps.y);
+    int max_z_mip = int(pc.size.w);
+    float inv_steps = 1.0 / float(steps);
+    float thin = pc.steps.z;
     float R2 = pc.radius.x * pc.radius.x;
+    float neg_two_inv_R2 = -2.0 / R2;
+    vec2 inv_size = 1.0 / pc.size.xy;
+
+    float dphi = PI / float(slices);
+    float cd = cos(dphi), sd = sin(dphi);
+    float phi0 = turn * dphi;
+    float cphi = cos(phi0), sphi = sin(phi0);
+
     float vis = 0.0;
     vec3 back = vec3(0.0);   // the hidden arcs' light given back
     for (int s = 0; s < slices; s++) {
-        float phi = (float(s) + turn) * PI / float(slices);
-        // The slice's direction is taken in view space; its step in window pixels (y down) is that many times shorter
-        // across where a texel is wider than tall there: with aspect = wide the game draws an ultrawide view into a
-        // 16:9 target, and lengths are counted in heights.
-        vec3 dirV = vec3(cos(phi), -sin(phi), 0.0);
-        vec2 o = vec2(dirV.x / pc.size.z, -dirV.y);
-        vec3 ortho = normalize(dirV - dot(dirV, V) * V);
-        vec3 axis = cross(dirV, V);
-        vec3 pn = N - axis * dot(N, axis) / max(dot(axis, axis), 1e-8);
-        float plen = length(pn);
+        vec3 dirV = vec3(cphi, -sphi, 0.0);
+        vec2 o = vec2(cphi * pc.size.z, sphi);
+        // incremental rotation to next slice
+        float next_c = cphi * cd - sphi * sd;
+        sphi = cphi * sd + sphi * cd;
+        cphi = next_c;
+
+        vec3 ortho = dirV - dot(dirV, V) * V;
+        float ol2 = dot(ortho, ortho);
+        if (ol2 < 1e-8) continue;
+        ortho *= inversesqrt(ol2);
+        float no = dot(N, ortho);
+        float plen = sqrt(nv * nv + no * no);
         if (plen < 1e-4) continue;
-        float cn = clamp(dot(pn, V) / plen, -1.0, 1.0);
-        float n = sign(dot(pn, ortho)) * acos(cn);
-        float sn = sin(n);
-        // lowest horizons: the tangent plane on either side
-        float lo1 = cos(n + PI * 0.5), lo0 = cos(n - PI * 0.5);
+        float inv_plen = 1.0 / plen;
+        float cn = clamp(nv * inv_plen, -1.0, 1.0);
+        float sn = no * inv_plen;
+        float n = (no >= 0.0 ? 1.0 : -1.0) * fast_acos(cn);
+        // lowest horizons: the tangent plane on either side: cos(n + pi/2) = -sin(n), cos(n - pi/2) = +sin(n)
+        float lo1 = -sn, lo0 = sn;
         float c1 = lo1, c0 = lo0;
-        // per side, the offset of the sample that set the horizon (.xy, in texels) and its length (.z)
         vec3 far1 = vec3(0.0), far0 = vec3(0.0);
+
         for (int i = 0; i < steps; i++) {
-            float t = (float(i) + jit) / float(steps);
+            float t = (float(i) + jit) * inv_steps;
             float len = max(t * t * r_px, 1.0 + float(i));
+            int mip = clamp(int(floor(log2(max(len, 1.0)))) - 2, 0, max_z_mip);
+            float mip_scale = float(1 << mip);
+            ivec2 mlim = max(isz >> mip, ivec2(1)) - 1;
             vec2 so = o * len;
-            for (int side = 0; side < 2; side++) {
-                vec2 win = vec2(p) + 0.5 + (side == 0 ? so : -so);
-                if (win.x < 0.0 || win.y < 0.0 || win.x >= pc.size.x || win.y >= pc.size.y) continue;
-                ivec2 sq = ivec2(win);
-                float sz = z_at(sq);
-                if (sz == 0.0) continue;   // the sky hides nothing
-                vec3 H = pos_of(vec2(sq) + 0.5, sz) - P;
-                float h2 = dot(H, H);
-                if (h2 < 1e-8) continue;
-                float ch = dot(H, V) * inversesqrt(h2);
-                // full within 0.7 R, gone at R; "thin" times the square of the offset along the view direction
-                // adds to the squared distance: the depth buffer has no thickness, and a thin shape in front of the surface (bars,
-                // a cage) would otherwise hide its sky like a wall (after the thin-occluder compensation in XeGTAO,
-                // XeGTAO.hlsli, XeGTAO_MainPass, which scales the sample offset's view-space depth; no code copied)
-                float dv = dot(H, V);
-                float wt = clamp(2.0 - 2.0 * (h2 + pc.steps.z * dv * dv) / R2, 0.0, 1.0);
-                if (LIT) {
-                    if (side == 0 && mix(lo1, ch, wt) > c1) far1 = vec3(so, len);
-                    if (side == 1 && mix(lo0, ch, wt) > c0) far0 = vec3(-so, len);
+
+            // Side 0 (+so)
+            vec2 win0 = p_center + so;
+            if (win0.x >= 0.0 && win0.y >= 0.0 && win0.x < pc.size.x && win0.y < pc.size.y) {
+                ivec2 sq = min(ivec2(win0) >> mip, mlim);
+                float sz = texelFetch(z_tex, sq, mip).r;
+                if (sz != 0.0) {
+                    vec3 H = pos_of((vec2(sq) + 0.5) * mip_scale, sz) - P;
+                    float h2 = dot(H, H);
+                    if (h2 >= 1e-8 && h2 < R2) {
+                        float dv = dot(H, V);
+                        float wt = clamp(2.0 + (h2 + thin * dv * dv) * neg_two_inv_R2, 0.0, 1.0);
+                        if (wt > 0.0) {
+                            float m = mix(lo1, dv * inversesqrt(h2), wt);
+                            if (m > c1) {
+                                c1 = m;
+                                if (LIT) far1 = vec3(so, len);
+                            }
+                        }
+                    }
                 }
-                if (side == 0) c1 = max(c1, mix(lo1, ch, wt));
-                else c0 = max(c0, mix(lo0, ch, wt));
+            }
+
+            // Side 1 (-so)
+            vec2 win1 = p_center - so;
+            if (win1.x >= 0.0 && win1.y >= 0.0 && win1.x < pc.size.x && win1.y < pc.size.y) {
+                ivec2 sq = min(ivec2(win1) >> mip, mlim);
+                float sz = texelFetch(z_tex, sq, mip).r;
+                if (sz != 0.0) {
+                    vec3 H = pos_of((vec2(sq) + 0.5) * mip_scale, sz) - P;
+                    float h2 = dot(H, H);
+                    if (h2 >= 1e-8 && h2 < R2) {
+                        float dv = dot(H, V);
+                        float wt = clamp(2.0 + (h2 + thin * dv * dv) * neg_two_inv_R2, 0.0, 1.0);
+                        if (wt > 0.0) {
+                            float m = mix(lo0, dv * inversesqrt(h2), wt);
+                            if (m > c0) {
+                                c0 = m;
+                                if (LIT) far0 = vec3(-so, len);
+                            }
+                        }
+                    }
+                }
             }
         }
-        float h1 = n + min(acos(c1) - n, PI * 0.5);
-        float h0 = n + max(-acos(c0) - n, -PI * 0.5);
-        float a = 0.25 * (-cos(2.0 * h1 - n) + cn + 2.0 * h1 * sn) + 0.25 * (-cos(2.0 * h0 - n) + cn + 2.0 * h0 * sn);
-        vis += plen * a;   // a slice's share: an open surface sums to 1 over the turns, whatever its slant
+
+        float h1 = n + min(fast_acos(c1) - n, PI * 0.5);
+        float h0 = n + max(-fast_acos(c0) - n, -PI * 0.5);
+        float arc1 = 0.25 * (-cos(2.0 * h1 - n) + cn + 2.0 * h1 * sn);
+        float arc0 = 0.25 * (-cos(2.0 * h0 - n) + cn + 2.0 * h0 * sn);
+        vis += plen * (arc1 + arc0);
         if (LIT) {
-            // the arc hidden on each side, from the tangent plane to the horizon, and the light of what hides it
-            float hid1 = arc(n + PI * 0.5, n, cn, sn) - arc(h1, n, cn, sn);
-            float hid0 = arc(n - PI * 0.5, n, cn, sn) - arc(h0, n, cn, sn);
+            // arc(n +/- pi/2) = 0.25 * (2 * cn + (2 * n +/- pi) * sn)
+            float hid1 = 0.25 * (2.0 * cn + (2.0 * n + PI) * sn) - arc1;
+            float hid0 = 0.25 * (2.0 * cn + (2.0 * n - PI) * sn) - arc0;
             vec3 lit = vec3(0.0);
-            if (hid1 > 0.002) lit += hid1 * given_back(p, far1, inv_amb);
-            if (hid0 > 0.002) lit += hid0 * given_back(p, far0, inv_amb);
+            if (hid1 > 0.002) lit += hid1 * given_back(p_center, inv_size, far1, inv_amb);
+            if (hid0 > 0.002) lit += hid0 * given_back(p_center, inv_size, far0, inv_amb);
             back += plen * lit;
         }
     }
