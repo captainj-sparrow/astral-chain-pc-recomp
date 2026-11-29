@@ -463,3 +463,25 @@ across both pictures in `gfx_present.c` worth measuring first. For the game rend
 lifetimes to find stores and standalone clears that can be eliminated safely.
 [Apple's Metal performance traces](https://developer.apple.com/videos/play/wwdc2026/388/),
 [Apple's drawable pool guidance](https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work)
+
+### Unused depth and stencil attachments
+
+MoltenVK 1.4.2 translates `VK_ATTACHMENT_STORE_OP_NONE` to a regular Metal store. Vulkan replay can omit the
+depth/stencil attachment itself when a color pass begins with both tests disabled and a bounded scan of the
+guest commands finds a pass boundary before any depth or stencil use. The pass keeps its original render area
+and sample count. Depth/stencil writes, clears and ambiguous command sequences use the normal attachment.
+[MoltenVK's store action mapping](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.2/MoltenVK/MoltenVK/Vulkan/mvk_datatypes.mm#L595-L610)
+
+Run `--probe-vkexec` with `AC_OMIT_UNUSED_DEPTH=1` to check that the color result and previously initialized D32
+texels survive an eligible draw. The probe also checks that enabling depth writes later in the same pass updates
+the depth buffer.
+
+On the same M6 motorway sequence at 1080p with frame generation off, the opt-in path omitted depth/stencil
+for 3 out of about 140 passes per submission on average. Both runs held 60.0 fps. The replay GPU timer averaged 8.96 ms with the
+regular attachments and 9.19 ms with omission. An alternating four-second A/B run also showed no improvement
+(8.96 vs 9.57 ms across whole sampling windows). The option defaults to off. Set
+`AC_OMIT_UNUSED_DEPTH=1` to enable it. `AC_TRACE=perf` reports the number of passes that omitted depth under
+`depth omitted`.
+
+Retaining eligible whole-target clears across guest barriers left the standalone clear count unchanged on
+the motorway.

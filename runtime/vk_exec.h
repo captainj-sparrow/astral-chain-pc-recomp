@@ -47,6 +47,9 @@ typedef struct VkExec {
     VkCommandBuffer cb;                  // being recorded
     uint64_t fence;                      // timeline value the submission signals (vk_completion_add)
     int recorded;                        // Vulkan commands recorded so far; every handler adds the ones it records
+    const op_hdr *draw_op;                // current guest draw, while its handler is active
+    int draw_omits_depth;                // attachment choice to keep on a restart during this draw (-1 undecided)
+    int draw_in_last_handle;             // an OP_END in this stream ends the submission
     int in_pass;                         // inside vkCmdBeginRendering
     uint32_t dirty;                      // VK_EXEC_DIRTY_*
 
@@ -57,6 +60,7 @@ typedef struct VkExec {
     uint32_t pass_w, pass_h, pass_layers;            // render area and layer count of the open (or next) pass
     float pass_scale;                                // its targets' VkTexImage.scale: game viewports and scissors
                                                      // are multiplied by it
+    int pass_omits_depth;                             // the open pass does not attach the logical depth target
     int pass_noatt;                                   // the pass has no attachment: its size follows the draws (vk_exec_noatt_dims)
     VkFormat pass_color[8], pass_depth, pass_stencil; // attachment formats of the pass (VkPipelineRenderingCreateInfo);
                                                       // VK_FORMAT_UNDEFINED: none

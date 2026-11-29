@@ -415,7 +415,6 @@ static void resolve_rt(VkExec *ex) {
     resolve_target(r->depth, &r->dview, r->has_dview, 1, d);
     ex->pass_depth = d->image && (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? d->format : VK_FORMAT_UNDEFINED;
     ex->pass_stencil = d->image && (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? d->format : VK_FORMAT_UNDEFINED;
-    ex->pipe.depth_fmt = d->image ? d->nvn_format : 0;
     if (d->image) {
         if (d->width < w) w = d->width;
         if (d->height < h) h = d->height;
@@ -582,6 +581,7 @@ static struct {
     uint64_t skipped[VK_BAR_N];             // asked for with nothing recorded since the last barrier
     uint64_t ended[VK_END_N];               // open passes ended, by what ended them
     uint64_t passes, same_rt;               // passes begun; those on the targets of the pass before (a restart)
+    uint64_t depth_omitted;                 // passes that omitted their unused depth/stencil attachment
     uint64_t game, game_in_pass;            // OP_BARRIER ops; those inside an open pass
     uint64_t clears_load, clears_image;     // whole-target clears: folded into a pass's load op, recorded as image clears
     uint64_t narrow, elided;                // pass begins behind a narrow barrier (counted in rec too), behind none
@@ -628,9 +628,9 @@ static void bar_log(uint64_t subs) {
     for (int i = 0; i < 8 && BC.game_bits[i].n; i++)
         b += (size_t)snprintf(bits + b, sizeof bits - b, " %#x x%.1f", (unsigned)BC.game_bits[i].bits, (double)BC.game_bits[i].n * k);
     rt_log("perf: passes per submission %.1f (%.1f on the targets of the pass before), ended by: %s; game barriers %.1f "
-           "(%.1f in a pass), bits:%s; whole-target clears: %.1f as load ops, %.1f as image clears",
+           "(%.1f in a pass), bits:%s; whole-target clears: %.1f as load ops, %.1f as image clears; depth omitted %.1f",
            (double)BC.passes * k, (double)BC.same_rt * k, buf, (double)BC.game * k, (double)BC.game_in_pass * k, bits,
-           (double)BC.clears_load * k, (double)BC.clears_image * k);
+           (double)BC.clears_load * k, (double)BC.clears_image * k, (double)BC.depth_omitted * k);
     memset(&BC, 0, sizeof BC);
 }
 
@@ -949,12 +949,64 @@ static uint32_t clears_fold(VkExec *ex, VkClearValue v[9]) {
     return m;
 }
 
+// Dynamic rendering fixes its attachments at begin. Omit depth/stencil only when the linear stream proves both
+// tests stay disabled until this pass must end. The bounded scan falls back at calls, jumps and unknown work.
+static int can_omit_depth(const VkExec *ex) {
+    if (!ex->pass_ncolor || ex->pipe.ds.dt || ex->pipe.ds.st) return 0;
+    static int mode = -1;
+    if (mode < 0) mode = rt_knob("OMIT_UNUSED_DEPTH", "0");
+    if (!RT_KNOB_ON(mode)) return 0;
+    const op_hdr *h = nvn_op_next(ex->draw_op);
+    for (int n = 0; n < 128; n++, h = nvn_op_next(h)) {
+        if (h->size < sizeof *h || (h->size & 7)) return 0;
+        const void *a = nvn_op_payload(h);
+        switch (h->op) {
+        case OP_END: return ex->draw_in_last_handle;
+        case OP_BARRIER: return 1;
+        case OP_SET_RT:
+            if (h->size < sizeof *h + sizeof(p_set_rt)) return 0;
+            if (memcmp(&ex->rt, a, sizeof ex->rt)) return 1;
+            break;
+        case OP_BIND_STATE: {
+            if (h->size < sizeof *h + sizeof(p_bind_state)) return 0;
+            const p_bind_state *b = a;
+            if (b->kind == 5) {
+                ds_st ds;
+                memcpy(&ds, b->bytes, sizeof ds);
+                if (ds.dt || ds.st) return 0;
+            }
+            break;
+        }
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
+        case OP_CLEAR_COLOR: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_STENCIL:
+        case OP_POLY_OFFSET: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_RASTER_DISCARD: case OP_PRIM_RESTART:
+        case OP_BIND_PROGRAM: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
+        case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL:
+            break;
+        default: return 0;   // includes depth/stencil clears
+        }
+    }
+    return 0;
+}
+
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
     resolve_rt(ex);
     vk_contact_pass_begin(ex);
     vk_ao_pass(ex);     // after the opaque lighting, before the transparents (vk_ao.c)
     vk_dlaa_pass(ex);   // DLAA runs before the bloom chain's first pass (vk_dlaa.c)
+    VkClearValue clv[9];
+    uint32_t cl = ex->npclear ? clears_fold(ex, clv) : 0;   // before the barrier: clears that do not fold are recorded
+    // Keep the logical target and original render area, sample count and scale even when the attachment is unused.
+    const VkExecTarget *d = &ex->depth;
+    int omit_depth = 0;
+    if (ex->draw_op) {
+        if (ex->draw_omits_depth < 0)
+            ex->draw_omits_depth = d->image && !(cl & 0x300) && !vk_dump_armed && can_omit_depth(ex);
+        omit_depth = ex->draw_omits_depth;
+    }
+    ex->pipe.depth_fmt = d->image && !omit_depth ? d->nvn_format : 0;
     // Learned targets (VkTexImage.fb_learned) are attached in the feedback layout
     VkImage want[9];
     VkImageAspectFlags wasp[9];
@@ -962,13 +1014,11 @@ void vk_exec_pass_begin(VkExec *ex) {
     uint32_t fbl = 0;
     for (uint32_t i = 0; i < 9; i++) {
         const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
-        if ((i < 8 && i >= ex->pass_ncolor) || !t->image || !t->img || !t->img->fb_learned) continue;
+        if ((i < 8 ? i >= ex->pass_ncolor : omit_depth) || !t->image || !t->img || !t->img->fb_learned) continue;
         fbl |= 1u << i;
         if (has_image(want, nwant, t->image)) continue;
         want[nwant] = t->image, wasp[nwant++] = i < 8 ? VK_IMAGE_ASPECT_COLOR_BIT : t->img->aspect;
     }
-    VkClearValue clv[9];
-    uint32_t cl = ex->npclear ? clears_fold(ex, clv) : 0;   // before the barrier: clears that do not fold are recorded
     if (ex->pass_rt != ex->rt_serial && (vk_exec_chain_on() & 2)) {   // other targets than the pass before: its name
         uint64_t pair = ex->last_rt_hash * 0x9E3779B97F4A7C15ull ^ ex->rt_hash;
         ex->pass_key = (pair + pair_n[pair >> 56]++ * 0xD6E8FEB86659FD93ull) | 1;
@@ -988,6 +1038,8 @@ void vk_exec_pass_begin(VkExec *ex) {
     // the chain test above, so the resets neither sit in a pass nor break the pass chain (vk_exec_xfer.c).
     vk_exec_oq_resets(ex);
     BC.passes++;
+    BC.depth_omitted += omit_depth;
+    ex->pass_omits_depth = omit_depth;
     if (ex->pass_rt == ex->rt_serial) BC.same_rt++;
     ex->pass_rt = ex->rt_serial;
     if (vk_gpuprof_on()) vk_gpuprof_mark(ex, 1, 0);
@@ -1005,8 +1057,7 @@ void vk_exec_pass_begin(VkExec *ex) {
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (cl >> i & 1) ca[i].clearValue = clv[i];
     }
-    const VkExecTarget *d = &ex->depth;
-    if (d->image) {
+    if (d->image && !omit_depth) {
         VkRenderingAttachmentInfo a = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view_of(ex, d),
                                        .imageLayout = fbl >> 8 & 1 ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                    : VK_IMAGE_LAYOUT_GENERAL,
@@ -1019,8 +1070,8 @@ void vk_exec_pass_begin(VkExec *ex) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {ex->pass_w, ex->pass_h}},
                           .layerCount = ex->pass_layers, .colorAttachmentCount = ex->pass_ncolor,
                           .pColorAttachments = ca,
-                          .pDepthAttachment = ex->pass_depth ? &da : NULL,
-                          .pStencilAttachment = ex->pass_stencil ? &sa : NULL};
+                          .pDepthAttachment = ex->pass_depth && !omit_depth ? &da : NULL,
+                          .pStencilAttachment = ex->pass_stencil && !omit_depth ? &sa : NULL};
     vkCmdBeginRendering(ex->cb, &ri);
     vk_exec_frame.passes++;
     ex->recorded++;
@@ -1038,7 +1089,7 @@ void vk_exec_pass_end_why(VkExec *ex, int why) {
     if (vk_exec_chain_on() & 2) {
         for (int i = 0; i < 9; i++) {
             const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
-            if (!t->image || !t->img) continue;
+            if ((i == 8 && ex->pass_omits_depth) || !t->image || !t->img) continue;
             VkTexImage *m = (VkTexImage *)t->img;
             uint32_t s[4];
             target_sub(t, s);
@@ -1059,7 +1110,7 @@ void vk_exec_pass_end_why(VkExec *ex, int why) {
     uint64_t stamp = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     for (int i = 0; i < 8; i++)
         if (ex->color[i].image) vk_texture_gpu_written(ex->color[i].tex), tfr_note(&ex->color[i], stamp);
-    if (ex->depth.image) vk_texture_gpu_written(ex->depth.tex), tfr_note(&ex->depth, stamp);
+    if (ex->depth.image && !ex->pass_omits_depth) vk_texture_gpu_written(ex->depth.tex), tfr_note(&ex->depth, stamp);
 }
 
 VkCommandBuffer vk_exec_inline_begin(int *reopen) {
@@ -1258,7 +1309,7 @@ static void maybe_split(VkExec *ex) {
     n_parts++;
 }
 
-static void walk(VkExec *ex, const op_hdr *h, int depth) {
+static void walk(VkExec *ex, const op_hdr *h, int depth, int last_handle) {
     for (;;) {
         if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
             rt_fatal("vk: corrupt command record at %p: op %u size %u", (const void *)h, h->op, h->size);
@@ -1269,7 +1320,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         case OP_JUMP: h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target; continue;
         case OP_CALL:
             if (depth >= CALL_DEPTH) rt_fatal("vk: command buffer calls nested deeper than %d", CALL_DEPTH);
-            walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1);
+            walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1, 0);
             break;
         case OP_SET_RT: set_rt(ex, a); break;
         case OP_CLEAR_COLOR: clear_color(ex, a); break;
@@ -1329,8 +1380,16 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
             vk_exec_barrier(ex, VK_BAR_GAME);
             break;
         }
-        case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_UPDATE_UB: case OP_DRAW_IDX_IND: case OP_DISPATCH_IND:
-            if (h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND) vk_exec_frame.draws_seen++, split_draws++;
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
+            vk_exec_frame.draws_seen++, split_draws++;
+            ex->draw_op = h;
+            ex->draw_in_last_handle = last_handle;
+            // Texture uploads can reopen rendering after a draw has selected its pipeline.
+            ex->draw_omits_depth = ex->in_pass ? ex->pass_omits_depth : -1;
+            vk_exec_op_draw(ex, h->op, a);
+            ex->draw_op = NULL;
+            break;
+        case OP_DISPATCH: case OP_UPDATE_UB: case OP_DISPATCH_IND:
             if (h->op == OP_DISPATCH || h->op == OP_DISPATCH_IND) vk_exec_frame.dispatches++, split_draws++;
         case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
         case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
@@ -1384,7 +1443,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     if (n && vk_gpuprof_on()) vk_gpuprof_mark(ex, 0, 0);
     for (int i = 0; i < n; i++) {
         if (!handles[i]) rt_fatal("vk: command handle %d of a submission is null", i);
-        walk(ex, nvn_op_first(handles[i]), 0);
+        walk(ex, nvn_op_first(handles[i]), 0, i == n - 1);
     }
     vk_exec_pass_end_why(ex, VK_BAR_END);
     vk_exec_clears_flush(ex);   // a clear no pass took: the next submission, or the present, sees it

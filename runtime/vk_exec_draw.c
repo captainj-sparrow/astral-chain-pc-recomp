@@ -1242,7 +1242,7 @@ static uint32_t attached_as(const VkExec *ex, const SubRange *r) {
     if (!r->image) return 0;
     for (uint32_t i = 0; i < 9; i++) {
         const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
-        if ((i < 8 && i >= ex->pass_ncolor) || t->image != r->image) continue;
+        if ((i < 8 ? i >= ex->pass_ncolor : ex->pass_omits_depth) || t->image != r->image) continue;
         if (t->level < r->l0 || t->level >= r->l1) continue;
         if (!t->is3d && (t->base_layer + t->layers <= r->a0 || t->base_layer >= r->a1)) continue;
         m |= 1u << i;
