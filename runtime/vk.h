@@ -116,8 +116,13 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 // The present thread, before a vk_present_blit: fn runs once at the start of that blit's command buffer, before
 // anything reads src, records into it and returns the image the blit shows in src's place (of src's size and layout;
 // *fmt its format, src's unless fn sets another); NULL clears it (vk_dlssg.c: frame generation's evaluations). slot:
-// the blit's command buffer slot (of 8 in flight), whose earlier use has finished.
-void vk_present_pre_record(VkImage (*fn)(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt));
+// the blit's command buffer slot (of 8 in flight), whose earlier use has finished. fn may split the blit
+// (vk_present_split) and leave *cb the command buffer the rest of it records into.
+void vk_present_pre_record(VkImage (*fn)(VkCommandBuffer *cb, VkImage src, unsigned slot, VkFormat *fmt));
+// In that hook: cb, recorded so far, is submitted signalling the timeline semaphore sem = sig, and the blit goes on in
+// the returned command buffer, whose submission waits for sem = wait as well: work between the two on the same queue
+// from another API (vk_mfxfg.mm: MetalFX frame interpolation on MoltenVK's MTLCommandQueue).
+VkCommandBuffer vk_present_split(VkCommandBuffer cb, unsigned slot, VkSemaphore sem, uint64_t sig, uint64_t wait);
 // The present thread, before a vk_present_blit, for frame generation's frames. oob: the blit's present goes out on the
 // out-of-band queue (vk_oob_present_queue, when the device has one), which NVIDIA Reflex leaves out of its latency
 // tracking. more: the blit shows a further picture of a game frame whose first was already shown, so the performance

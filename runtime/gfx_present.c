@@ -144,6 +144,9 @@ static VkImageView g_sc_view[MAX_IMAGES];   // colour attachment views for the m
 static VkSemaphore g_render_done[MAX_IMAGES];
 static VkCommandPool g_pool;
 static VkCommandBuffer g_cb[FRAMES];
+static VkCommandBuffer g_cb2[FRAMES];      // a blit's second command buffer, after a split (vk_present_split)
+static VkSemaphore g_split_sem;            // the split's timeline semaphore and the value the second part waits for
+static uint64_t g_split_val;
 static VkFence g_fence[FRAMES];
 static VkSemaphore g_acquire[FRAMES];
 static unsigned g_frame;
@@ -625,10 +628,38 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
 }
 
 // vk_present_pre_record: set and taken on the present thread only (vk_backend.c present_main)
-static VkImage (*g_pre_record)(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt);
-void vk_present_pre_record(VkImage (*fn)(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt)) {
+static VkImage (*g_pre_record)(VkCommandBuffer *cb, VkImage src, unsigned slot, VkFormat *fmt);
+void vk_present_pre_record(VkImage (*fn)(VkCommandBuffer *cb, VkImage src, unsigned slot, VkFormat *fmt)) {
     g_pre_record = fn;
 }
+
+// The hook's command buffer cb (of slot) ends here and goes to the queue signalling sem = sig, without the swapchain
+// image's acquire; the rest of the blit records into the slot's second command buffer, returned, whose submission also
+// waits for sem = wait. Both parts are done once the slot's fence is: the second waits for the first.
+VkCommandBuffer vk_present_split(VkCommandBuffer cb, unsigned slot, VkSemaphore sem, uint64_t sig, uint64_t wait) {
+    VkCtx *c = vk_ctx();
+    vkEndCommandBuffer(cb);
+    VkSemaphoreSubmitInfo si_sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = sem, .value = sig,
+                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi,
+                        .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &si_sig};
+    vk_queue_lock();
+    VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+    vk_queue_unlock();
+    if (r != VK_SUCCESS) {
+        vk_device_fault_report(r);
+        rt_fatal("gfx: the first part of a split blit was not submitted (%d)", (int)r);
+    }
+    g_split_sem = sem, g_split_val = wait;
+    VkCommandBuffer cb2 = g_cb2[slot];
+    vkResetCommandBuffer(cb2, 0);
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(cb2, &bi);
+    return cb2;
+}
+
 void vk_present_fg(int oob, int more) {
     plat_rmutex_lock(&g_pl);
     g_blit_oob = oob && vk_oob_present_queue() != VK_NULL_HANDLE;
@@ -697,9 +728,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     uint64_t crumb = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     vk_crumb(cb, VK_CRUMB_PRESENT, crumb);
     if (g_pre_record && general) {   // frame generation (vk_dlssg.c): its evaluations, and the frame shown in src's place
-        VkImage (*fn)(VkCommandBuffer, VkImage, unsigned, VkFormat *) = g_pre_record;
+        VkImage (*fn)(VkCommandBuffer *, VkImage, unsigned, VkFormat *) = g_pre_record;
         g_pre_record = NULL;
-        src = fn(cb, src, slot, &fmt);
+        src = fn(&cb, src, slot, &fmt);   // cb: the second command buffer when it split the blit (vk_present_split)
     }
     VkImage dst = g_sc_img[idx];
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
@@ -793,12 +824,16 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);
     vkEndCommandBuffer(cb);
 
-    VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
-                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+    VkSemaphoreSubmitInfo wait[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
+                                      .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT},
+                                     {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_split_sem,
+                                      .value = g_split_val, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
+    g_split_sem = VK_NULL_HANDLE;
     VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
                                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = wait[1].semaphore ? 2 : 1,
+                        .pWaitSemaphoreInfos = wait,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_queue_lock();
@@ -918,6 +953,7 @@ void gfx_window_start(void) {
         VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool,
                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FRAMES};
         vkAllocateCommandBuffers(c->device, &ai, g_cb);
+        vkAllocateCommandBuffers(c->device, &ai, g_cb2);
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (int i = 0; i < FRAMES; i++) {

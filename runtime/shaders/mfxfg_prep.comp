@@ -1,0 +1,88 @@
+#version 450
+// MetalFX frame interpolation (runtime/vk_mfxfg.mm): the interpolator's inputs, from what frame generation keeps of the
+// game's frame (vk_dlssg.c).
+//
+// Over the picture (size): the HUD-less scene into this frame's colour input, and the HUD, the picture's pixels where it
+// differs from the HUD-less scene (or a neighbour does: the HUD's soft edges), with alpha 1 there and 0 elsewhere, for
+// MetalFX to lay over the frame it makes.
+//
+// Over the scene (rsize): the depth aspect into the R32F image MetalFX reads, and the game's motion vectors checked
+// against the two pictures, as FSR 3's frame generation does (ffxfg_check.comp): a vector is the surface's, and what a
+// pixel shows may not move with it (the glow the motorbike's rear light casts on the road, a wet road's reflections and
+// motion blur). MetalFX moves every pixel along its vector, so on the new game's motorway the rear wheel was left behind
+// as a second, blocky copy on the road beside the bike: the road's vectors there are about 450 scene pixels a frame,
+// where its picture moves about a quarter of that. FSR 3 offers its optical flow in such a place; MetalFX has none to
+// read, so the pixel tries fractions of its own vector (the picture's motion there runs along it): a vector of more than
+// k.w scene pixels that reads a colour off by more than k.y in the last picture gives way to the fraction (0 to 7/8)
+// that reads the nearest colour, when that is within k.x and twice better than the vector by k.y. On the dumped
+// motorway frame that replaced 71 % of the road's vectors beside the bike (median error 54 of 255 with the game's
+// vector, 11 with the fraction, a quarter as the median) and none on the billboards or the sky, whose vectors hold.
+// A pixel given another vector has its depth pushed back by 1 / k.z in view space, so a pixel of the same surface whose
+// vector holds stays in front of it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D back;       // the game's frame, with its HUD
+layout(binding = 1) uniform sampler2D hudless;    // the same without it, of its size and format
+layout(binding = 2) uniform sampler2D depth;      // the scene depth, its depth aspect: 0 near, 1 far
+layout(binding = 3) uniform writeonly image2D color;
+layout(binding = 4) uniform writeonly image2D ui;
+layout(binding = 5, r32f) uniform writeonly image2D zout;
+layout(binding = 6) uniform sampler2D mv;         // the game's motion vectors: to last frame's place, scene pixels
+layout(binding = 7) uniform sampler2D prev;       // the last frame's HUD-less picture (bilinear)
+layout(binding = 8, rg16f) uniform writeonly image2D mvout;
+layout(binding = 9) uniform sampler2D cur;        // this frame's HUD-less picture again (bilinear)
+layout(push_constant) uniform P {
+    ivec2 size, rsize;
+    vec4 k;            // explained within, off by at least, 1 / the push back, vectors from (scene pixels)
+    float threshold;   // the largest difference in a channel still taken for the scene (code values, 0..1)
+    float zinf;        // the depth of a point at infinity, for the push back: view = c / (zinf - depth)
+    int check;         // 1: prev holds the last frame (a history to check the vectors against)
+} pc;
+
+shared bool diff[100];
+
+float max3(vec3 v) { return max(v.r, max(v.g, v.b)); }
+bool inside(vec2 q) { return all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(1.0))); }
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(at, pc.rsize))) {
+        vec2 v = texelFetch(mv, at, 0).xy;
+        float z = texelFetch(depth, at, 0).r;
+        if (pc.check != 0 && dot(v, v) > pc.k.w * pc.k.w) {
+            vec2 uv = (vec2(at) + 0.5) / vec2(pc.rsize), to = uv + v / vec2(pc.rsize);
+            vec3 c = textureLod(cur, uv, 0.0).rgb;
+            float off = inside(to) ? max3(abs(c - textureLod(prev, to, 0.0).rgb)) : 1e9;
+            if (off > pc.k.y) {
+                float best = pc.k.x, f = 1.0;
+                for (int i = 0; i < 8; i++) {
+                    vec2 q = uv + (float(i) * 0.125) * (to - uv);
+                    float e = max3(abs(c - textureLod(prev, q, 0.0).rgb));
+                    if (e < best) best = e, f = float(i) * 0.125;
+                }
+                if (f < 1.0 && off >= 2.0 * best + pc.k.y) {
+                    v *= f;
+                    z = min(pc.zinf + (z - pc.zinf) * pc.k.z, 1.0);
+                }
+            }
+        }
+        imageStore(mvout, at, vec4(v, 0.0, 0.0));
+        imageStore(zout, at, vec4(z, 0.0, 0.0, 0.0));
+    }
+    // The HUD test over a 10x10 tile (the group's 8x8 and a pixel around it), each pixel's once, then the 3x3 around
+    // each from there: 2 reads a pixel instead of 18 (1.3 ms of the pass at 3840x2160 on an M6 before)
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - 1;
+    for (uint i = gl_LocalInvocationIndex; i < 100u; i += 64u) {
+        ivec2 p = clamp(base + ivec2(int(i % 10u), int(i / 10u)), ivec2(0), pc.size - 1);
+        vec3 d = abs(texelFetch(back, p, 0).rgb - texelFetch(hudless, p, 0).rgb);
+        diff[i] = max3(d) > pc.threshold;
+    }
+    barrier();
+    if (any(greaterThanEqual(at, pc.size))) return;
+    vec4 b = texelFetch(back, at, 0), s = texelFetch(hudless, at, 0);
+    imageStore(color, at, s);
+    ivec2 l = ivec2(gl_LocalInvocationID.xy) + 1;
+    bool hud = false;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) hud = hud || diff[(l.y + y) * 10 + l.x + x];
+    imageStore(ui, at, hud ? vec4(b.rgb, 1) : vec4(0));
+}

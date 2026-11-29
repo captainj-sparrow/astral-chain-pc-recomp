@@ -72,8 +72,8 @@ extern "C" int vk_lowlat_backend(void);                 // vk.h: 0 off, 1 Reflex
 extern "C" const char *vk_dlssg_running(void);          // vk_dlssg.h: "2x".."6x" while generated frames show, or NULL
 extern "C" int vk_dlssg_choice_state(void);             // vk_dlssg.h: 0 runs, 1 restart, 2 not here, 3 no upscaler
 extern "C" int vk_dlssg_max_multiplier(void);           // vk_dlssg.h: 2..6, 0 not offered here
-extern "C" int vk_dlssg_method_offered(int m);          // vk_dlssg.h: method 1 DLSS, 2 FSR 3 runs here
-extern "C" int vk_dlssg_method_in_use(void);            // vk_dlssg.h: 0 none, 1 DLSS, 2 FSR 3
+extern "C" int vk_dlssg_method_offered(int m);          // vk_dlssg.h: method 1 DLSS, 2 FSR 3, 3 MetalFX runs here
+extern "C" int vk_dlssg_method_in_use(void);            // vk_dlssg.h: 0 none, 1 DLSS, 2 FSR 3, 3 MetalFX
 bool tab_cheats(float scale);        // ui/cheats_tab.cpp; true: restart into the rebuild
 int audout_mix_channels(void);       // ov_audout.c: what the game mixes, 2 or 6; 0 before it opened its output
 void audout_meters(float peak[6]);   // ov_audout.c: the highest sample per speaker since the last call
@@ -685,22 +685,33 @@ static void rows_upscaling(void) {
         opt_choice_list("AC_FRAME_GENERATION", UI_MENU_FRAMEGEN, fv, fn, n, UI_MENU_FRAMEGEN_DESC, fcur, fnote);
         // switched on after the start: NGX, NVIDIA Reflex and its present queue come up with the device
         restart_row(vk_dlssg_choice_state() == 1, UI_MENU_FRAMEGEN_RESTART_DESC);
-        // the method: the note says which one makes the frames, or that the one asked for does not run here
+        // the method: the note says which one makes the frames, or that the one asked for does not run here. mm: each
+        // entry's method for vk_dlssg_method_offered (1 DLSS, 2 FSR 3, 3 MetalFX). A Mac has no DLSS and has MetalFX.
+#ifdef __APPLE__
+        static const char *const mv[] = {"auto", "metalfx", "fsr3"};
+        static const int mm[] = {0, 3, 2};
+        const char *mn[] = {menu_text(UI_MENU_UPSCALING_AUTO), "Apple MetalFX", menu_text(UI_MENU_FRAMEGEN_METHOD_FSR)};
+        const UiTextId mdesc = UI_MENU_FRAMEGEN_METHOD_DESC_APPLE;
+#else
         static const char *const mv[] = {"auto", "dlss", "fsr3"};
+        static const int mm[] = {0, 1, 2};
         const char *mn[] = {menu_text(UI_MENU_UPSCALING_AUTO), menu_text(UI_MENU_FRAMEGEN_METHOD_DLSS),
                             menu_text(UI_MENU_FRAMEGEN_METHOD_FSR)};
+        const UiTextId mdesc = UI_MENU_FRAMEGEN_METHOD_DESC;
+#endif
         const char *mset = cfg_value("AC_FRAME_GENERATION_METHOD");
         int mcur = 0;
         for (int i = 0; i < 3; i++)
             if (mset && !strcmp(mset, mv[i])) mcur = i;
         static char note_m[64];
         const char *mnote = nullptr;
-        int inuse = vk_dlssg_method_in_use();
-        if (mcur && !vk_dlssg_method_offered(mcur)) mnote = menu_text(UI_MENU_UPSCALING_UNAVAILABLE);
-        else if (inuse && strcmp(fg ? fg : "off", "off"))
-            snprintf(note_m, sizeof note_m, menu_text(UI_MENU_PRESENT_IN_USE), mn[inuse]), mnote = note_m;
-        opt_choice_list("AC_FRAME_GENERATION_METHOD", UI_MENU_FRAMEGEN_METHOD, mv, mn, 3, UI_MENU_FRAMEGEN_METHOD_DESC,
-                        mcur, mnote);
+        int inuse = vk_dlssg_method_in_use(), shown = 0;
+        for (int i = 1; i < 3; i++)
+            if (mm[i] == inuse) shown = i;
+        if (mcur && !vk_dlssg_method_offered(mm[mcur])) mnote = menu_text(UI_MENU_UPSCALING_UNAVAILABLE);
+        else if (shown && strcmp(fg ? fg : "off", "off"))
+            snprintf(note_m, sizeof note_m, menu_text(UI_MENU_PRESENT_IN_USE), mn[shown]), mnote = note_m;
+        opt_choice_list("AC_FRAME_GENERATION_METHOD", UI_MENU_FRAMEGEN_METHOD, mv, mn, 3, mdesc, mcur, mnote);
     }
 }
 
