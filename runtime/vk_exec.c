@@ -1282,6 +1282,13 @@ static void set_rt(VkExec *ex, const p_set_rt *r) {
 // A part also spans at least AC_SPLIT_US (1000) of replay time: a split costs about 40 us of the render thread
 // (vkQueueSubmit2, a command buffer, the mirror prologue), and a fight frame of 2,000 draws made 15 parts on the 7900X;
 // a millisecond of recording is a fraction of a millisecond of GPU work, so the GPU still starts early.
+// Under MoltenVK on Apple Silicon (vk_caps.moltenvk_apple) AC_SPLIT_US defaults to SPLIT_US_MVK instead. MoltenVK
+// encodes a command buffer's Metal commands inside vkQueueSubmit2, so the GPU starts a part only after the whole part
+// was recorded and encoded; and Astral Chain waits (nvnSyncWait) for its last frame's GPU work before building the
+// next, so the game's work, the replay and the GPU's run one after another. On an Apple M6 (a 1920x1080 scene to
+// 3840x2160, a camera pan in the HQ) frames came in 2.0 to 2.7 parts, the replay took 2.3 ms of each and the game
+// waited 13 ms for the GPU at 9.5 ms of timed GPU work: bound by that chain at 80% GPU use, not by the GPU.
+#define SPLIT_US_MVK 400
 static int split_n = -1, split_draws, part_start;
 static uint64_t split_ns, part_t0;
 static uint64_t n_parts, n_subs;
@@ -1290,7 +1297,8 @@ static void maybe_split(VkExec *ex) {
     if (split_n < 0) {
         split_n = cfg_int("AC_SPLIT_DRAWS");
         if (split_n < 0) split_n = 0;
-        int us = cfg_int("AC_SPLIT_US");
+        const char *set = cfg_get("AC_SPLIT_US");
+        int us = !(set && *set) && vk_caps.moltenvk_apple ? SPLIT_US_MVK : cfg_int("AC_SPLIT_US");
         split_ns = us > 0 ? (uint64_t)us * 1000 : 0;
         rt_log("vk: replay command buffer split every %d draws between passes, parts of at least %d us%s", split_n,
                us > 0 ? us : 0, split_n ? "" : " (off)");
