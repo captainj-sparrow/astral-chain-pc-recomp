@@ -586,6 +586,66 @@ static void ww_writer(void *arg) {
     }
 }
 
+typedef struct { uint64_t base, size; atomic_int stop; atomic_uint queries; } ReadWatch;
+
+static void read_watch_reset(void *arg) {
+    ReadWatch *s = arg;
+    uint64_t pages[512];
+    while (!atomic_load(&s->stop)) {
+        plat_mem_written(s->base, s->size, pages, 512, 1);
+        atomic_fetch_add(&s->queries, 1);
+    }
+}
+
+// RomFS-sized, unaligned reads while the renderer resets the destination's write watch.
+static void file_read_watch_test(void) {
+    const uint32_t size = 1583224;
+    uint64_t g = plat_mem_grain(), span = (size + g - 1 + 0xe00) & ~(g - 1);
+    uint64_t base = reserve_somewhere(span, 1);
+    int committed = base && plat_mem_commit(base, span);
+    CHECK(committed, "commit the file-read destination");
+    if (!committed) return;
+    uint8_t *data = malloc(size);
+    CHECK(data != NULL, "file-read test data");
+    if (!data) return;
+    for (uint32_t i = 0; i < size; i++) data[i] = (uint8_t)(i * 37 + i / 4096);
+    char path[] = "/tmp/ac-read-watch-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "create the file-read fixture");
+    if (fd < 0) { free(data); return; }
+    close(fd);
+    CHECK(plat_file_write_atomic(path, data, size), "write the file-read fixture");
+    PlatFile *f = plat_file_open(path);
+    CHECK(f != NULL, "open the file-read fixture");
+    unlink(path);
+    if (!f) { free(data); return; }
+    ReadWatch s = {.base = base, .size = span};
+    PlatThread *thread = plat_thread_new(read_watch_reset, &s, "read watch reset");
+    CHECK(thread != NULL, "start the concurrent watch resets");
+    if (!thread) { plat_file_close(f); free(data); return; }
+    while (!atomic_load(&s.queries)) plat_pause();
+    uint8_t *dst = (uint8_t *)(uintptr_t)(base + 0xe00);
+    int errors = 0, corrupt = 0;
+    for (int i = 0; i < 100; i++) {
+        uint32_t done = 0;
+        while (done < size) {
+            int64_t n = plat_file_pread(f, dst + done, size - done, done);
+            if (n <= 0) { errors++; break; }
+            done += (uint32_t)n;
+        }
+        if (done == size && memcmp(dst, data, size)) corrupt++;
+    }
+    atomic_store(&s.stop, 1);
+    plat_thread_join(thread);
+    CHECK(!errors && !corrupt, "file reads against %u watch resets: %d errors, %d corrupt reads",
+          atomic_load(&s.queries), errors, corrupt);
+    CHECK(plat_file_pread(f, dst, 4096, size) == 0, "file read at EOF");
+    CHECK(plat_mem_protect(base, span, PLAT_PROT_READ), "protect the file-read destination");
+    CHECK(plat_file_pread(f, dst, 4096, 0) == -2, "a genuinely read-only destination is rejected");
+    plat_file_close(f);
+    free(data);
+}
+
 static void mem_tests(void) {
     uint64_t g = plat_mem_grain();
     CHECK(g == (uint64_t)sysconf(_SC_PAGESIZE), "grain is the host page size (%llu)", (unsigned long long)g);
@@ -750,6 +810,7 @@ int main(void) {
     redirect_tests();
     fiber_tests();
     mem_tests();
+    file_read_watch_test();
     printf("macos platform test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
