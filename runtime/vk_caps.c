@@ -121,7 +121,9 @@ void vk_caps_init(VkCtx *c) {
     // BotW and Astral Chain on AMD). The translator biases gather coordinates by the host's sub-texel precision; NVIDIA rounds
     // as Maxwell does. AC_GATHER_BIAS=<bits> forces it (0: off).
     uint32_t gather = env_u32("AC_GATHER_BIAS", c->props.vendorID == 0x10de ? 0 : l->subTexelPrecisionBits);
-    gfx_shader_set_host(vk_caps.float64, vk_caps.sbuf_align, told, gather);
+    const char *contraction = cfg_value("AC_FRAGMENT_CONTRACTION");
+    int contract_fs = !strcmp(contraction, "auto") ? vk_caps.moltenvk_apple : !strcmp(contraction, "1");
+    gfx_shader_set_host(vk_caps.float64, vk_caps.sbuf_align, told, gather, contract_fs);
     if (gather) rt_log("vk caps: gather coordinates biased for %u sub-texel bits (AC_GATHER_BIAS)", gather);
 
     char dv[32];

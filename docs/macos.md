@@ -439,3 +439,36 @@ without the list when the compressed layout prevents it from binding to its orig
 `AC_TARGET_COMPRESSION=0` to disable the default for comparison.
 [MoltenVK image usage](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.2/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm#L1166-L1179),
 [Metal texture compression](https://developer.apple.com/documentation/metal/optimizing-texture-data)
+
+### Fragment shader arithmetic on Apple Silicon
+
+With `fragment_contraction = auto`, MoltenVK on Apple Silicon lets the shader translator omit
+`NoContraction` on eligible fragment arithmetic. Metal can then fuse a multiply and an add into a single
+operation with one rounding. The translator still marks sensitive operations as precise, including small
+biases before reciprocals. Vertex and compute shaders keep their existing arithmetic. Set
+`fragment_contraction = 0` under `[performance]` or launch with `AC_FRAGMENT_CONTRACTION=0` for separate
+rounding. Restart after changing the setting. The runtime keys the shader cache by arithmetic mode.
+The first switch in this test translated 530 shaders in 10.9 seconds and built pipelines in another 9.4 seconds
+during prewarm. Later launches reused the cache.
+
+The M6 motorway benchmark used game version 1.0.1, MoltenVK 1.4.2, High AO from PR #161 at
+`4e8484b`, lossless render-target compression, FIFO and a 60 fps target. The game rendered at 3840×2160
+with render scale 100 and temporal upscaling and frame generation off. The presentation pass downscaled
+to a 3840×1018 window and applied RCAS at 80. Each run started with a fresh profile and
+`tools/input/new_game.txt`. Results use 60-frame reporting windows ending between 63 and 83 seconds of
+world time. GPU time covers timestamped Vulkan replay work.
+
+| Fragment arithmetic | Game fps | Replay GPU ms/frame |
+|---|---:|---:|
+| Separate rounding, baseline 1 | 37.39 | 26.14 |
+| Separate rounding, baseline 2 | 36.99 | 26.42 |
+| Contraction, run 1 | 60.00 | 11.12 |
+| Contraction, run 2 | 60.00 | 11.12 |
+
+Both arithmetic modes also rendered a 3840×2160 motorway capture at 73 seconds with a 30 fps target. The
+character, lighting, tunnel, and subtitles appeared consistent. Animation and effects were at slightly
+different positions, so the captures support a visual check only.
+
+A phase-grouped AO gather measured 35.60 fps. Direct Metal resource binding measured 37.10 fps and a
+vertical-only downscale shortcut measured 37.04 fps. All three experiments used the baseline arithmetic
+and the same game settings.

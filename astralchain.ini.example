@@ -109,6 +109,9 @@
 # tex_memo = 1
 # desc_template = 1
 # push_skip = 1
+# Allow multiply-add contraction in translated fragment shaders (restart required). Auto enables it on Apple
+# Silicon with MoltenVK. Set 0 for separate rounding or 1 to enable it explicitly.
+# fragment_contraction = auto
 # Submit GPU work in parts every N draws between passes so the GPU starts earlier (0 to 1000; 0 = off), each part at
 # least split_us microseconds long (0 to 20000).
 # split_draws = 64
