@@ -65,6 +65,7 @@ typedef struct {
     int gpl;                           // VK_EXT_graphics_pipeline_library enabled with fast linking (AC_GPL=0: off)
     int amd;                           // an AMD GPU (vendor 0x1002), any driver
     int amd_sc;                        // AMD's Windows driver branch for RDNA 1 and 2 ("AMD proprietary shader compiler")
+    int moltenvk_apple;                // MoltenVK on Apple Silicon: colour target format lists allow lossless compression
     int radv_rdna2;                    // RADV on an RDNA 2 GPU (GFX10.3): colour targets get a format list (vk_texture.c
                                        // target_compression)
 } VkCaps;

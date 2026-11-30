@@ -428,3 +428,14 @@ regular attachments and 9.19 ms with omission. An alternating four-second A/B ru
 
 Retaining eligible whole-target clears across guest barriers left the standalone clear count unchanged on
 the motorway.
+
+### Lossless render-target compression on Apple Silicon
+
+Vulkan replay now supplies a format list for eligible color targets on Apple Silicon with MoltenVK. The list contains
+the image's own format and its linear or sRGB twin, when one exists. MoltenVK can then omit Metal's
+`pixelFormatView` usage, allowing lossless compression on eligible textures. A rendering view that needs another
+format uses the existing fallback, which recreates the target and copies its contents. A guest pool texture retries
+without the list when the compressed layout prevents it from binding to its original storage. Set
+`AC_TARGET_COMPRESSION=0` to disable the default for comparison.
+[MoltenVK image usage](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.2/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm#L1166-L1179),
+[Metal texture compression](https://developer.apple.com/documentation/metal/optimizing-texture-data)

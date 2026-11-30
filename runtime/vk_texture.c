@@ -247,9 +247,10 @@ int vk_format_compressed(VkFormat f) {   // vkCmdClearColorImage takes no block-
            (f >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && f <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);
 }
 
-// AC_TARGET_COMPRESSION (default: 1 under RADV on an RDNA 2 GPU, vk_caps.radv_rdna2; 0 elsewhere): a colour render
-// target is made MUTABLE_FORMAT with a format list (VkImageFormatListCreateInfo) of its own format and its sRGB or
-// UNORM twin. Without a list, RADV keeps delta colour compression off for a MUTABLE_FORMAT image below GFX11 (Mesa
+// AC_TARGET_COMPRESSION: a colour render target is made MUTABLE_FORMAT with a format list (VkImageFormatListCreateInfo)
+// of its own format and any sRGB or UNORM twin. On Apple Silicon, the list lets MoltenVK drop
+// MTLTextureUsagePixelFormatView, making eligible textures available for Metal's lossless compression.
+// Without a list, RADV keeps delta colour compression off for a MUTABLE_FORMAT image below GFX11 (Mesa
 // radv_image.c radv_are_formats_dcc_compatible): the Steam Deck's GFX10.3 and every RDNA1/2 card on Linux rendered
 // without it. ANV does the same for 8- to 32-bit formats below gfx12.5 (Mesa anv_image.c formats_ccs_e_compatible:
 // Tiger Lake to Raptor Lake integrated GPUs). Both accept a listed format with the same bits per channel (Mesa
@@ -259,9 +260,8 @@ int vk_format_compressed(VkFormat f) {   // vkCmdClearColorImage takes no block-
 // deck_power.sh), Steam Deck profile, camera turn in Harmony Square, two series of three alternating runs each
 // (2026-11-20): the GPU time per frame went from 11.28 to 10.91 ms (-3.3%), then with this rule from 11.23 to 10.75 ms
 // (-4.3%), the groups apart both times; the frame interval moved by -0.6% and -0.4%, on a scene the CPU bounds there
-// (104 targets listed). Only that rule and that profile were measured, so the default covers RDNA 2
-// under RADV alone, and the scene colour the contact shadows write from a compute shader (vk_contact.c, off in the
-// Steam Deck profile) stays without a list: the measurement had no such target.
+// (104 targets listed). The default covers RADV on RDNA 2 and MoltenVK on Apple Silicon. The scene colour that contact
+// shadows write from a compute shader (vk_contact.c) stays without a list.
 // A view in a format outside the list makes the target again without one (unlist): Astral Chain draws its 8-bit picture
 // into an R11G11B10F scene target through an RGBA8 view for the case results' backdrop, and RADV takes no compression
 // for formats of three and four channels together anyway.
@@ -270,7 +270,7 @@ int vk_format_compressed(VkFormat f) {   // vkCmdClearColorImage takes no block-
 static int target_compression(void) {
     static int on = -1;
     if (on < 0) {
-        on = rt_knob("TARGET_COMPRESSION", vk_caps.radv_rdna2 ? "1" : "0") == 1;
+        on = rt_knob("TARGET_COMPRESSION", vk_caps.radv_rdna2 || vk_caps.moltenvk_apple ? "1" : "0") == 1;
         if (on) rt_log("vk: colour render targets made with a format list, for the driver's colour compression "
                        "(AC_TARGET_COMPRESSION)");
     }
@@ -306,7 +306,10 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(c->device, img, &req);
     if ((e->f.depth || e->f.stencil) && req.size > guest_size) return 0;
-    if (e->pub.format_list && req.size > guest_size) return n_listed_unbound++, 0;   // metadata past its storage
+    if (e->pub.format_list && req.size > guest_size) {
+        if (!vk_caps.moltenvk_apple) n_listed_unbound++;   // MoltenVK retries without the list
+        return 0;
+    }
     VkMemSpan sp;
     if (!req.size) return 0;   // an image the device could not lay out (image_size)
     if (!vk_mem_resolve(e->pub.addr, req.size, &sp) || !sp.alloc || sp.alloc_offset % req.alignment) return 0;
@@ -317,6 +320,14 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
     e->bound_to = sp.alloc;
     e->pub.mem_size = req.size;
     return 1;
+}
+
+static VkImage create_pool_image(VkCtx *c, Tex *e, const VkImageCreateInfo *ci, uint64_t guest_size) {
+    VkImage img;
+    if (vkCreateImage(c->device, ci, NULL, &img) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (bind_pool_memory(c, e, img, guest_size)) return img;
+    vkDestroyImage(c->device, img, NULL);
+    return VK_NULL_HANDLE;
 }
 
 // agl's BC4 encoder draws a BC texture's blocks through an RGBA16UI view, one texel per 8-byte block (refs/nxnative
@@ -836,17 +847,25 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     e->last_use = submit_epoch;
     e->pub.addr = k->addr;
     e->pub.format_list = (uint8_t)listed;
-    e->pub.view_twin = listed ? listed_fmts[1] : VK_FORMAT_UNDEFINED;
-    n_listed += listed;
     e->bc_gen = bc_verdict >= 0 ? bc_gen : 0;
     VkImage img = VK_NULL_HANDLE;
     if (scale <= 1.0f && nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
-        if (vkCreateImage(c->device, &ci, NULL, &img) == VK_SUCCESS && !bind_pool_memory(c, e, img, L.size)) {
-            vkDestroyImage(c->device, img, NULL);
-            img = VK_NULL_HANDLE;
+        img = create_pool_image(c, e, &ci, L.size);
+        if (!img && listed && vk_caps.moltenvk_apple) {
+            // Keep guest pool aliases when Metal's compressed layout requires more space or a different alignment.
+            ci.pNext = fl.pNext;
+            e->pub.format_list = 0;
+            img = create_pool_image(c, e, &ci, L.size);
+            if (img) {
+                listed = 0;
+            } else {
+                ci.pNext = &fl;   // the image needs its own allocation either way
+                e->pub.format_list = 1;
+            }
+        }
+        if (!img)
             log_limited(&n_unbound, "texture %#llx (%ux%u fmt %#x) cannot alias its pool memory; own memory instead",
                         (unsigned long long)k->addr, w, h, d->format);
-        }
     }
     if (!img) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -858,6 +877,8 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             return NULL;
         }
     }
+    e->pub.view_twin = listed ? listed_fmts[1] : VK_FORMAT_UNDEFINED;
+    n_listed += listed;
     if (e->alloc) {   // own memory: counted against the cache budget (sweep_cache)
         VmaAllocationInfo mi;
         vmaGetAllocationInfo(c->vma, e->alloc, &mi);
