@@ -1,8 +1,47 @@
 #version 450
 // Ambient occlusion (runtime/vk_ao.c run): the blur that averages ao.comp's 4x4 pattern out, at the occlusion's own
-// resolution, and the step that turns the visibility into the factor on the light.
-// Cooperatively loads the 11x11 tile of ao_tex into shared memory (lossless fp16 packing, 968 bytes) so each 8x8
-// workgroup performs 121 texelFetch calls instead of 1,344 across the 4x4 bilateral blur and LIT normal reconstruction.
+// resolution, where it costs a quarter of what it did per pixel of the light target, and the step that turns the
+// visibility into the factor on the light. Each texel averages the 4x4 texels from two before it to one after it, the
+// pattern's span, so every pattern value counts once; the average therefore sits half a texel before the texel on each
+// axis, which ao_apply.frag takes into account. Each texel also counts by how close its view z is to the centre's, 1
+// over the near half of the tolerance, so occlusion stays on its side of a depth edge and a surface that slants away
+// still counts its texels alike. Each 8x8 workgroup cooperatively loads the 11x11 tile of ao_tex into shared memory
+// (lossless fp16 packing, 968 bytes), reducing 21 texelFetch calls per thread (1,344 per workgroup) to 121 for both
+// the 4x4 bilateral blur and LIT normal reconstruction.
+// The visibility becomes what is left of the ambient light through a fixed curve (vk_ao.c AO_OPEN, AO_POWER,
+// AO_MULTIBOUNCE): visibilities from "open" up are 1, the rest, scaled to 0..1, is raised to "power" and lifted by the
+// multi-bounce fit.
+// The factor then takes that occlusion on one part of the pixel only, per colour channel.
+// It spares the game's fog. Astral Chain's opaque fragment shaders end with their distance fog:
+//   t   = pow(clamp((distance to the camera - start) / range, 0, 1), exponent)
+//   f   = t * cube.a * (1 + h * (bright - 1)),   h = clamp(luminance of the lit surface - threshold, 0, 1)
+//   out = mix(lit surface, cube.rgb * scale, f)
+// with cube a small cube map read along the direction from the camera to the surface, in world space. The fog is light
+// scattered in front of the surface, which nothing near that surface hides, and it can be most of a pixel's light with
+// a small f: in a misty street at 20 m, f is 0.03 and the fog's colour 500 times the surface's. Multiplying the whole
+// pixel by the occlusion dug dark, blurred shapes into the mist around every distant object. The same fog is computed
+// here from the texel's view-space position and the light target's pixel the texel stands for, and what is left of
+// that pixel is the surface's light.
+// And, with LIT (a specialization constant: the frame's ambient light is known, vk_ao.c frame_light), it spares what
+// the sky did not give. The game's opaque shaders light a surface with
+//   mask x albedo x ambient(N) + local lights + reflections + what the surface emits
+// where ambient(N) is the ambient cube map read along the normal times a constant of the c5 block. Occlusion hides
+// the sky, so it takes light from the first term and from the reflections of the surroundings. The albedo is not
+// known here, but it is at most ALBEDO, which bounds what the sky gives: the occlusion is taken on
+// min(surface, ALBEDO x ambient(N)) of the pixel. A pixel brighter than the ambient light can explain (a sign, a
+// surface under a lamp) keeps the rest.
+// Without LIT the whole surface takes the occlusion, and it lets go of what glows instead: where the light target is
+// several times its typical brightness (ao_meter.comp), a lit sign, a lamp, a fire's glow on the ground, the
+// visibility goes to 1, so emissive surfaces are not dimmed.
+// Each channel's factor is 1 - (1 - k) x part / pixel, k being what is left of the ambient light: it never goes below
+// the plain occlusion k nor above 1. Where the pixel holds less light than the fog computed here (a surface drawn
+// without fog), the part is 0.
+// The bounce of the gi level (vk_ao.c, vk_rc.c; with LIT and world0.w > 0, which the other levels never set): g, the
+// light the visible surfaces send this one over the ambient light, from rc_resolve.comp's probes in mean_tex, blended
+// to the texel between the 4 probes around it by distance and by how close their view z is to its own (the nearest in
+// depth when none matches). It is capped, scaled and faded out with distance (the probes are least steady far away),
+// and the factor becomes 1 + share x (g - (1 - k)): the part the sky gives gets g of the ambient light on top of what
+// the occlusion leaves. It can then exceed 1 (ao_apply.frag lets it, up to 1 + the cap).
 // In: .rgb the visibility per channel, .a view z (0 sky). Out: .rgb the factor on the light, .a view z (0 sky).
 layout(constant_id = 0) const bool LIT = false;
 const float ALBEDO = 0.9;   // no surface reflects more of the ambient light than this

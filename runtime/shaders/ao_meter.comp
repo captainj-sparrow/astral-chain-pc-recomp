@@ -1,7 +1,9 @@
 #version 450
 // Ambient occlusion (runtime/vk_ao.c run): the light target's typical brightness, for ao_blur.comp to tell surfaces
-// that glow or stand in a strong light from the rest. One 64-thread workgroup reads a 32x18 grid of bilinear taps
-// (9 taps per thread) and reduces the geometric mean of their luminance in shared memory into a 1x1 image.
+// that glow or stand in a strong light from the rest. The light target holds scene light before the game's exposure, so
+// "bright" has no fixed value: the same lamp is 0.5 on the night motorway and 40 in a daylit street. One 64-thread
+// workgroup (32x2) reads a 32x18 grid of bilinear taps (9 taps per thread), reduces their log luminance in shared
+// memory, and writes the geometric mean, which a few very bright texels (the neon itself) hardly move, into a 1x1 image.
 layout(local_size_x = 32, local_size_y = 2) in;
 layout(binding = 0) uniform sampler2D light_tex;
 layout(binding = 1, r32f) uniform writeonly image2D mean_out;

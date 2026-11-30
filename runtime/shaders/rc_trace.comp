@@ -1,8 +1,37 @@
 #version 450
 // Radiance cascades over the depth buffer, one cascade (runtime/vk_rc.c vk_rc_run): the light each probe receives from
 // the surfaces the depth buffer shows at screen distances [start, end) of it, merged with the cascade above.
-// Uses single-tap textureGather for bilinear depth_at (5x fewer depth fetches per ray step), Eberly/Drobot minimax
-// fast_acos, and pre-folded window-to-view FMA coefficients.
+//
+// The hierarchy is the screen-space ("flatland") one of Sannikov, "Radiance Cascades: A Novel Approach to Calculating
+// Global Illumination", section "Path of Exile 2 GI": probes on a screen grid (one every `spacing` occlusion texels, at
+// the middle texel of its cell), directions that are screen angles, intervals that are screen distances. From one
+// cascade to the next the spacing doubles, the directions double and the interval doubles in length, so each cascade
+// marches half the rays of the one below.
+// One march serves every elevation: a screen direction gives a half-plane through the probe's view ray (the slice of
+// ao.comp), in which a point is seen from the probe P at the angle theta from V = -P/|P| (0 towards the camera, pi
+// away from it). A depth sample at screen distance t is a surface point S and what lies behind it along its own view
+// ray: it covers the angles from theta(S) to theta of the direction of S (the endless thickness ao.comp assumes too).
+// The angles are cut into NB sectors, a bit each. Marching outwards, the sectors a sample covers that no nearer sample
+// of this interval covered take its light (ao_src.comp's, read at the level whose texels span a step), then count as
+// hidden. The sectors are grouped into K elevation bins, one image layer each: .rgb the light seen in the bin times
+// the share of the bin it covers, .a that share. Samples farther than `reach` from the probe in view space neither
+// light nor hide: the game's ambient light stands for them (its sky dome is geometry, not cleared depth).
+// A sample is a point of its ray, with the depth interpolated between the 4 texels around (depth_at, using a single
+// textureGather): with the nearest texel's centre in its place, the direction to a sample 1 or 2 texels away is off
+// by tens of degrees and so is its angle (measured on a ground seen at a grazing angle: 63 degrees where the surface
+// runs at 105), which hid whole bins.
+// The merge: the light of the cascade above (already merged with those above it) is seen through what this interval
+// left open. Per bin, the far light is the mean of the two child directions, blended between the 4 probes around by
+// distance and by how close their view z is to this probe's (the nearest in depth alone when none matches), and the
+// part of its cover that this interval's own cover does not hide comes through: both covers start from the bin's far
+// end, the nearer hiding the farther (the "nested" rule; measured against a brute-force reference it kept the open
+// share of the hemisphere closer than the product of the open shares).
+// Which light counts (par.w > 0, vk_rc.c RC_LIGHT above): a surface not hidden by the occlusion already receives the
+// game's ambient light, so a sample sends only what it gives beyond the sky it hides, max(L - sky, 0), the sky being
+// the ambient cube map read along the direction to the sample in world space times its factor. A surface lit by the
+// same sky then changes nothing, and the result never darkens. par.w 0 counts the sample's whole light (from zero).
+// Layout of a cascade in its image: a grid of tiles, one per direction, each holding every probe (direction first), so
+// the probes around one are neighbour texels and the common case is one bilinear read per bin and child.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D z_tex;                          // view z per occlusion texel (ao_prep.comp)
 layout(binding = 1, rgba16f) uniform writeonly image2DArray rc_out;   // this cascade
@@ -22,6 +51,9 @@ layout(push_constant) uniform P {
                            // determinant (the third row's direction is the cross product of the first two times it)
 } pc;
 
+// K elevation bins of PER sectors each. Measured against a brute-force reference on two captured frames (the error of
+// g over its mean): K 1 0.76 / 0.75, K 2 0.44 / 0.54, K 4 0.39 / 0.48, K 8 0.37 / 0.47; 64 sectors in place of 32
+// gained nothing.
 const int K = 4, NB = 32, PER = NB / K;
 const float PI = 3.14159265;
 

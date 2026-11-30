@@ -1,10 +1,34 @@
 #version 450
 // Ambient occlusion, second step (runtime/vk_ao.c run), at the occlusion's resolution (the target's or half of it).
-// Horizon-based ambient occlusion (Jimenez et al. 2016) with optional horizon-based indirect lighting credit (LIT,
-// Mayaux 2018). Uses ao_prep.comp's depth-aware MIP pyramid for far horizon samples to keep scattered reads in L1
-// cache, pre-folded window-to-view linear coefficients, orthonormal slice projection, Eberly/Drobot minimax fast_acos,
-// and incremental slice rotation.
-// Output: .rgb the visibility per colour channel (1 open, 0 enclosed), .a the texel's view z (0 sky).
+// Each texel's view-space position comes from ao_prep.comp's z and the projection's scales (a perspective projection:
+// clip w is a multiple of view z, and x and y depend on their own coordinate and z alone, which vk_ao.c checks); the
+// normal from the nearer of its z neighbours on each axis. The horizon is then searched along a few screen directions
+// (slices): in each slice, the highest point seen above the surface on either side, within a world-space radius,
+// bounds the visible arc, and the cosine-weighted visible part of the hemisphere is integrated in closed form over the
+// arc between the two horizons and the normal projected into the slice (horizon-based ambient occlusion, after Jimenez
+// et al. 2016, "Practical Real-Time Strategies for Accurate Indirect Occlusion"). Slice angles and step offsets follow
+// a 4x4 pattern that ao_blur.comp averages out. The pattern stays put from frame to frame, with a temporal upscaler
+// too (vk_ao.c has the measurement).
+// Near samples (< 16 occlusion texels) and normal reconstruction read mip 0 of ao_prep.comp's view-z pyramid; farther
+// samples read coarser levels (level 1 from 16 texels, level 2 from 32, level 3 from 64) to keep scattered reads in L1
+// cache with negligible quality difference. Window-to-view linear coefficients are pre-folded on the CPU, slice angles advance by incremental rotation,
+// slice normals use direct orthonormal projection, and acos uses the Eberly/Drobot 3rd-degree minimax polynomial.
+// Output: .rgb the visibility per colour channel (1 open, 0 enclosed), .a the texel's view z (0 sky) for the
+// depth-aware blur and upsampling.
+//
+// LIT (a specialization constant: the frame's ambient light is known, vk_ao.c frame_light): the light of what hides
+// counts. On each side of a slice the arc between the tangent plane and the horizon is hidden, and the texel sees the
+// surfaces that raised the horizon there instead. The arc's cosine-weighted share (the same closed form, taken
+// between the two angles) is given back in proportion to those surfaces' light over the game's ambient light along
+// the texel's normal, per colour channel and at most whole: next to a lit sign the arc the sign hides keeps its
+// light, and no arc ever counts for more than the open sky it replaced (the light per arc after Mayaux 2018,
+// "Horizon-Based Indirect Lighting"). The light is one read of ao_src.comp's image per side, two thirds of the way to
+// the sample that set the horizon, at the level whose texels span the last two thirds of that way: what stands
+// between the texel and its horizon, without the texel's own light. A read per sample that raises the horizon gave
+// the same picture for 0.16 ms more on a 1472x828 scene (Arc 140T). The light counts from pc.lit.z times the ambient
+// light up (an obstacle lit by the same sky is seen from its lit side here, not from the side the texel faces, and
+// gave back most of every contact) and whole 1 / pc.lit.w later.
+// Without LIT the three channels hold the same visibility, and src_tex and amb_tex are stand-ins.
 layout(constant_id = 0) const bool LIT = false;
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D z_tex;       // view z with mips 0..max_z_mip (ao_prep.comp)
@@ -135,7 +159,7 @@ void main() {
         for (int i = 0; i < steps; i++) {
             float t = (float(i) + jit) * inv_steps;
             float len = max(t * t * r_px, 1.0 + float(i));
-            int mip = clamp(int(floor(log2(max(len, 1.0)))) - 2, 0, max_z_mip);
+            int mip = clamp(int(floor(log2(max(len, 1.0)))) - 3, 0, max_z_mip);
             float mip_scale = float(1 << mip);
             ivec2 mlim = max(isz >> mip, ivec2(1)) - 1;
             vec2 so = o * len;

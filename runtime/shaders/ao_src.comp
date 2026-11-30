@@ -1,9 +1,16 @@
 #version 450
-// Ambient occlusion (runtime/vk_ao.c run): the light the surfaces send out, levels 0..3 of the image ao.comp reads
-// where a surface hides part of another's sky. One level-0 texel stands for 2x2 occlusion texels: the light target's
-// average over their pixels (one bilinear tap in the middle of each occlusion texel's pixels), with the game's fog
-// taken out (ao_blur.comp has the formula). Levels 1..3 are downsampled in shared memory in the same dispatch,
-// avoiding vkCmdBlitImage and compute<->transfer pipeline switches.
+// Ambient occlusion (runtime/vk_ao.c run): the light the surfaces send out, level 0 (and levels 1..3) of the image
+// ao.comp reads where a surface hides part of another's sky. One level-0 texel stands for 2x2 occlusion texels: the
+// light target's average over their pixels (one bilinear tap in the middle of each occlusion texel's pixels), with the
+// game's fog taken out (ao_blur.comp has the formula): the fog is light scattered in front of the surface, which the
+// surface does not send to its neighbours. An occlusion texel of sky (view z 0) counts as dark: the sky's light is the
+// ambient light the occlusion takes away, and it must not leak into the roofs' edges. The fog is computed once, at the
+// middle of the texel with the mean view z of its surfaces.
+// The light target holds the opaque surfaces only when the occlusion runs: what the game draws afterwards (transparent
+// signs, neon tubes, LED panels) sends no light here.
+// Levels 1..3 are downsampled in shared memory in the same dispatch (and tail levels 4..5 in ao_mip.comp), avoiding
+// vkCmdBlitImage and compute<->transfer switches. The 2x2 box average drops the last row/column on an odd size
+// (negligible for indirect light).
 // Out: .rgb the light, .a the texel's mean view z (0 sky).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D z_tex;       // view z at the occlusion's resolution (ao_prep.comp)

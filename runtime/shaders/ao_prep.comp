@@ -1,10 +1,12 @@
 #version 450
 // Ambient occlusion, first step (runtime/vk_ao.c run): the view-space z of target pixel p * scale, one per occlusion
-// texel, through the inverse projection (vk_ao.c AO_SCALE: 2, half resolution), plus a 4-level depth-aware MIP pyramid
-// generated in shared memory in the same dispatch (after XeGTAO's PrefilterDepths16x16). ao.comp reads mip 0 for
-// normals and near samples and coarser mips for far samples so scattered horizon reads stay in L1 cache. 0 marks the
-// sky (cleared depth): no view-space point has z 0 in front of the camera.
+// texel, through the inverse projection (vk_ao.c AO_SCALE: 2, half resolution). ao.comp then reads this 4-byte image
+// instead of the 8-byte depth-stencil one, which keeps its many scattered reads in cache. 0 marks the sky (cleared
+// depth): no view-space point has z 0 in front of the camera.
 // The replay's viewports have negative heights, so window y grows downwards from ndc y = +1 (as in dlaa_mv.comp).
+// In the same dispatch, each 8x8 workgroup processes a 16x16 mip-0 tile and builds a 4-level depth-aware MIP pyramid
+// (levels 0..3) in shared memory (after XeGTAO's PrefilterDepths16x16), weighting each 2x2 quad toward its farthest
+// non-sky depth so distant horizon reads in ao.comp stay in L1 cache without bloating thin foreground occluders.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D depth_tex;
 layout(binding = 1, r32f) uniform writeonly image2D z_mip0;
@@ -29,20 +31,22 @@ float depth_to_z(ivec2 p, ivec2 sz) {
     return dot(pc.inv2, ndc) / dot(pc.inv3, ndc);
 }
 
-// Depth-aware 2x2 filter (after XeGTAO): averages samples belonging to the closest surface, dropping sky and
-// far background behind a depth edge so edges stay sharp without producing mid-air depths.
+// Depth-aware 2x2 filter (after XeGTAO_DepthMIPFilter): weights non-sky samples toward the farthest depth in the
+// quad using the AO radius falloff so thin foreground occluders (bars, railings, cages) do not bloat into thick
+// foreground blocks at coarse mips while smooth surfaces still average cleanly.
 float filter_z(float z0, float z1, float z2, float z3) {
-    float a0 = z0 == 0.0 ? 1e30 : abs(z0);
-    float a1 = z1 == 0.0 ? 1e30 : abs(z1);
-    float a2 = z2 == 0.0 ? 1e30 : abs(z2);
-    float a3 = z3 == 0.0 ? 1e30 : abs(z3);
-    float amin = min(min(a0, a1), min(a2, a3));
-    if (amin > 1e29) return 0.0;
-    float inv_tol = -1.0 / (0.04 * amin + 0.05);
-    float w0 = z0 == 0.0 ? 0.0 : clamp(1.0 + (a0 - amin) * inv_tol, 0.0, 1.0);
-    float w1 = z1 == 0.0 ? 0.0 : clamp(1.0 + (a1 - amin) * inv_tol, 0.0, 1.0);
-    float w2 = z2 == 0.0 ? 0.0 : clamp(1.0 + (a2 - amin) * inv_tol, 0.0, 1.0);
-    float w3 = z3 == 0.0 ? 0.0 : clamp(1.0 + (a3 - amin) * inv_tol, 0.0, 1.0);
+    float a0 = z0 == 0.0 ? 0.0 : abs(z0);
+    float a1 = z1 == 0.0 ? 0.0 : abs(z1);
+    float a2 = z2 == 0.0 ? 0.0 : abs(z2);
+    float a3 = z3 == 0.0 ? 0.0 : abs(z3);
+    float amax = max(max(a0, a1), max(a2, a3));
+    if (amax == 0.0) return 0.0;
+    const float falloff_mul = -1.0 / (1.5 * 0.6);
+    const float falloff_add = 1.0 / 0.6;
+    float w0 = z0 == 0.0 ? 0.0 : clamp((amax - a0) * falloff_mul + falloff_add, 0.0, 1.0);
+    float w1 = z1 == 0.0 ? 0.0 : clamp((amax - a1) * falloff_mul + falloff_add, 0.0, 1.0);
+    float w2 = z2 == 0.0 ? 0.0 : clamp((amax - a2) * falloff_mul + falloff_add, 0.0, 1.0);
+    float w3 = z3 == 0.0 ? 0.0 : clamp((amax - a3) * falloff_mul + falloff_add, 0.0, 1.0);
     return (z0 * w0 + z1 * w1 + z2 * w2 + z3 * w3) / (w0 + w1 + w2 + w3);
 }
 

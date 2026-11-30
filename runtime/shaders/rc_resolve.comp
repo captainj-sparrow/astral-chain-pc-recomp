@@ -1,6 +1,13 @@
 #version 450
 // Radiance cascades, last step (runtime/vk_rc.c vk_rc_run): cascade 0, merged by rc_trace.comp, to the bounce each probe
-// receives, in units of the game's ambient light along the probe's normal.
+// receives, in units of the game's ambient light along the probe's normal. Per screen direction and elevation bin the
+// light is weighted by the cosine to the normal over the part of the bin it covers and the normal's side sees: the
+// cover starts from the bin's far end (rc_trace.comp), and the weight between two angles of a slice has the closed
+// form ao.comp uses for the visibility. A uniform light L over the whole hemisphere gives g = L / ambient.
+// Out: .rgb g, .a the probe's view z (0: none), for the depth-aware blend up to the occlusion's texels.
+// Debug view of the open share (size.z 1): .rgb the cosine-weighted share of the visible hemisphere no bin covers, the
+// same closed form over the covered parts against the whole visible slice: an occlusion of long reach, which shows
+// whether the geometry the cascades see is right independently of the light.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D z_tex;            // view z per occlusion texel (ao_prep.comp)
 layout(binding = 1, rgba16f) uniform writeonly image2D g_out;

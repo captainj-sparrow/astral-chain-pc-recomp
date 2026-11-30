@@ -1,7 +1,20 @@
 #version 450
 // Ambient occlusion, last step (runtime/vk_ao.c run), drawn with hdr_fullscreen.vert into the game's light target with
-// a multiplying blend (the target's colour times this output). Depth-aware bilateral upsampling from ao_blur.comp's
-// half-resolution factor image.
+// a multiplying blend (the target's colour times this output). The factor on the light comes from ao_blur.comp at the
+// occlusion's resolution, the target's or half of it, one per colour channel (the game's fog keeps its light, and it
+// is coloured): occlusion texel k holds target pixel k * scale (ao_prep.comp), and its blurred value sits half a texel
+// before it on each axis (ao_blur.comp). Each pixel blends the four texels around it by their distance and by how
+// close their view z is to its own, so occlusion stays on its side of a depth edge; a pixel none of them matches with
+// a weight (a thin edge between two surfaces) takes the one nearest in depth.
+// With the gi level's bounce, a pixel whose four texels all lie on another surface (each texel holds one surface over
+// 2 pixels, so along a slanted depth edge a band of pixels has none of its own) took that surface's factor, which the
+// bounce makes far from 1: a lit plate's edge showed one-texel stairs against an unlit background. Only for such a
+// pixel, and only within the bounce's fade distance (mode.w), the 4x4 texels centred on it are searched for its own
+// surface, weighted by distance; elsewhere, and at every other level, the path is the one above.
+// Sky pixels (cleared depth) and pixels left open are discarded early: the blend then writes nothing there.
+// debug: the blend is off and every pixel shows the factor in place of the light.
+// With the gi level's bounce (mode.y > 0: the cap on g times its strength) the factor goes up to 1 + mode.y, and only
+// pixels whose factor stays within 0.004 of 1 are discarded; mode.y 0 keeps the factor at most 1 as before.
 layout(binding = 0) uniform sampler2D ao_tex;      // .rgb the factor on the light, .a view z (0 sky)
 layout(binding = 1) uniform sampler2D depth_tex;   // the scene depth, the target's size
 layout(location = 0) out vec4 frag;

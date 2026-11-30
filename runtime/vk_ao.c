@@ -8,10 +8,13 @@
 // of its own, with no depth target, and some passes later draws the opaque world into the light target with the same
 // depth. The first light-target pass with that depth after the linear depth pass is the opaque lighting; when the next
 // pass with other targets begins, or a dispatch or copy comes first, the steps run (runtime/shaders): ao_prep.comp takes
-// the scene depth to a view z at the occlusion's resolution, ao_src.comp the light target to the light the surfaces
-// send out, at half that resolution with coarser levels, ao.comp computes the occlusion, ao_blur.comp averages the
-// noise pattern out and turns the visibility into the factor on the light, and ao_apply.frag scales the result up and
-// multiplies the light target by it through a blend.
+// the scene depth to a view z at the occlusion's resolution and builds a 4-level depth-aware MIP pyramid in shared
+// memory in the same dispatch, ao_src.comp (and ao_mip.comp for tail levels 4-5) takes the light target to the light
+// the surfaces send out at half that resolution with coarser levels built on compute (no blits), ao.comp computes the
+// occlusion (sampling mip 0 near and coarser view-z mips for far samples), ao_blur.comp averages the noise pattern out
+// through a shared-memory tile and turns the visibility into the factor on the light, and ao_apply.frag scales the
+// result up and multiplies the light target by it through a blend. Compute passes synchronize with narrow compute
+// barriers instead of full ALL_COMMANDS barriers.
 // Transparent surfaces, particles, the bloom, the tonemap and the HUD come after, untouched. The
 // frame state starts over at each present (vk_ao_frame).
 //
@@ -579,7 +582,8 @@ static void comp_barrier(VkCommandBuffer cb) {
                            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                           .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+                           .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &di);
 }
@@ -860,7 +864,8 @@ static void run(VkExec *ex) {
     VkDescriptorImageInfo zm[Z_LEVELS];
     for (uint32_t k = 0; k < Z_LEVELS; k++)
         zm[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, k < A.z_levels ? A.z_mip[k] : A.z_mip[0], VK_IMAGE_LAYOUT_GENERAL};
-    // 1: view z and its 4-level depth-aware MIP pyramid in one dispatch; when !lit, overlap ao_meter with ao_prep
+    // 1: view z and its 4-level depth-aware MIP pyramid in one dispatch; when !lit, ao_meter overlaps with ao_prep
+    // (note: in AC_GPU_PASSES, ao_meter is therefore counted with step 1 rather than step 3)
     if (!lit) {
         VkWriteDescriptorSet wm[2] = {W_IMG(0, S, &light_in), W_IMG(1, I, &mean_out)};
         dispatch_lay(ex, 0, A.comp[1], A.lay_c, wm, 2, NULL, 0, 1, 1, 0);

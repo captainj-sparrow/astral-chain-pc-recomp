@@ -613,10 +613,12 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   The first light-target pass with the scene depth after the game's R32F linear-depth pass that writes colour is the
   opaque lighting (in play, every other frame, a pass with its colour writes masked off comes before it); when
   the next pass with other targets begins (or a dispatch or copy comes first), `ao_prep.comp` takes the scene depth to a
-  half-resolution view z, `ao_src.comp` the light target (without the fog) to the light the surfaces send out, at a
-  quarter of the scene's resolution with coarser levels, `ao.comp` searches horizons along 2 or 3 directions within
-  1.5 m and a quarter of the picture's height (GTAO's closed-form integral, a fixed 4x4 pattern), `ao_blur.comp`
-  averages the pattern out at half resolution with depth-aware weights and turns the visibility into the factor on the
+  half-resolution view z and builds a 4-level depth-aware MIP pyramid in shared memory in the same dispatch, `ao_src.comp`
+  (with `ao_mip.comp` for tail levels 4-5) takes the light target (without the fog) to the light the surfaces send out at
+  a quarter of the scene's resolution with coarser levels built on compute, `ao.comp` searches horizons along 2 or 3
+  directions within 1.5 m and a quarter of the picture's height (GTAO's closed-form integral, a fixed 4x4 pattern,
+  sampling mip 0 near and coarser view-z mips for far samples), `ao_blur.comp` averages the pattern out at half
+  resolution through a shared-memory tile with depth-aware weights and turns the visibility into the factor on the
   light by a fixed curve (visibility from 0.9 up is left alone, the rest to the power 1.5, then lifted by the
   multi-bounce fit of Jimenez et al. 2016 with an albedo of 0.3: `AO_OPEN`, `AO_POWER`, `AO_MULTIBOUNCE`), and
   `ao_apply.frag` scales the factor up and multiplies the light target through a blend. Transparents, bloom, tonemap
