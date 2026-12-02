@@ -747,6 +747,12 @@ static void mem_tests(void) {
     for (int i = 0; i < 3; i++) *(volatile uint8_t *)(uintptr_t)(wb + 5 * g + i * 0x1000) = 3;
     CHECK(plat_mem_written(wb, 16 * g, pages, 2, 1) == 2, "a full list stops at max");
     CHECK(plat_mem_written(wb, 16 * g, pages, 64, 1) == 1, "and keeps the rest for the next query");
+    for (int i = 0; i < 8; i++) *(volatile uint8_t *)(uintptr_t)(wb + i * g) = 7;
+    CHECK(plat_mem_written(wb, 8 * g, pages, 1, 1) == 1 && pages[0] == wb, "limited reset of adjacent open host pages");
+    n = plat_mem_written(wb, 8 * g, pages, 64, 1);
+    int ordered = n == 7;
+    for (int i = 0; ordered && i < 7; i++) ordered = pages[i] == wb + (i + 1) * g;
+    CHECK(ordered, "limited reset preserves every unreported host page");
     plat_mem_will_write(wb + 8 * g + 0x1000, 2 * g);
     CHECK(plat_mem_written(wb, 16 * g, pages, 64, 1) == 2 * g / 0x1000 && pages[0] == wb + 8 * g + 0x1000,
           "plat_mem_will_write marks exactly its range without a write");

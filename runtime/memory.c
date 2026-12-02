@@ -24,7 +24,8 @@
 #define STACK_OFF 0x10000000ull
 #define STACK_SIZE 0x10000000ull
 #define HEAP_OFF (STACK_OFF + STACK_SIZE + 0x10000000ull)
-#define HEAP_CAP (4 * GiB)
+#define HEAP_CAP (5 * GiB)
+_Static_assert(HEAP_OFF + HEAP_CAP <= LOW_SIZE, "guest heap must fit the reserved block");
 #define ALIAS_SIZE (64 * GiB)      // Horizon's for a 39-bit address space
 #define ALIAS_MIN (8 * GiB)        // the smallest one mem_init settles for (the game maps the pool, about 3.3 GiB)
 #define ALIAS_ALIGN (4 * GiB)

@@ -1,7 +1,7 @@
 // Apple MetalFX Temporal Scaler (vk_metalfx.mm): native MetalFX temporal upscaling and Native AA on macOS via
 // MoltenVK's VK_EXT_metal_objects interop, behind AC_UPSCALING=metalfx (astralchain.ini upscaling = metalfx, or auto
 // on macOS). vk_dlaa.c finds the scene, jitters it, makes its motion vectors and calls vk_metalfx_evaluate where the
-// upscaler runs; this file stages the scene color and depth into Metal-exportable images, splits the Vulkan command
+// upscaler runs; the backend exports the scene color and depth (staging incompatible inputs), splits the Vulkan command
 // buffer with a shared MTLSharedEvent timeline semaphore, and encodes MTLFXTemporalScaler directly onto MoltenVK's
 // MTLCommandQueue.
 #pragma once
@@ -11,6 +11,7 @@ typedef struct {
     VkImage image;
     VkFormat format;
     uint32_t width, height;   // the image's own extent (level 0)
+    int exportable;
     uint32_t level, layer;    // the subresource the scene is in
 } MetalFxImage;
 
@@ -32,7 +33,7 @@ extern "C" {
 void vk_metalfx_init(void);        // vk_dlaa_init, the device up: exports MTLDevice/MTLCommandQueue, checks MetalFX
 int vk_metalfx_available(void);    // MetalFX temporal scaling is supported and has not failed in this run
 void vk_metalfx_warm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int hdr);
-// Evaluates MetalFX. Records staging copies into *cb_io, splits the submission with a shared MTLSharedEvent so
+// Evaluates MetalFX. Stages inputs when required, splits the submission with a shared MTLSharedEvent so
 // MetalFX runs strictly between the pre- and post-upscaler Vulkan commands, and updates *cb_io to the new command
 // buffer. 0: MetalFX failed and is off for the rest of the run.
 int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e);

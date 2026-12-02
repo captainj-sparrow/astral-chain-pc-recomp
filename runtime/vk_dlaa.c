@@ -1376,8 +1376,10 @@ static int resolve(VkExec *ex, const VkExecTarget *src) {
         vk_exec_draw_new_cb();   // FSR 4 bound pipelines and sets of its own
         if (!ok) return 0;        // off for the rest of the run (vk_fsr4.c)
     } else if (D.backend == BK_METALFX) {
-        MetalFxEval f = {.color = {t->image, t->format, t->width, t->height, t->level, t->base_layer},
-                         .depth = {z->image, z->format, z->width, z->height, z->level, z->base_layer},
+        int color_export = t->img && t->img->image == t->image && t->img->format == t->format && t->img->metal_exportable;
+        int depth_export = z->img && z->img->image == z->image && z->img->format == z->format && z->img->metal_exportable;
+        MetalFxEval f = {.color = {t->image, t->format, t->width, t->height, color_export, t->level, t->base_layer},
+                         .depth = {z->image, z->format, z->width, z->height, depth_export, z->level, z->base_layer},
                          .mv = e->mv, .out = e->out, .w = w, .h = h, .ow = ow, .oh = oh,
                          .jx = jx, .jy = jy, .reset = D.reset, .hdr = hdr};
         int ok = vk_metalfx_evaluate(&cb, &f);
@@ -1786,26 +1788,19 @@ const char *vk_dlaa_upscaler_name(void) {
 // on a temporally resolved picture only softens it. Upscaling, the edge and weight passes come before the upscaler
 // (vk_dlaa_pass marks the frame resolved where the scene ends) and the blending pass then copies the upscaled picture.
 // With anti_aliasing = off and no upscaler, SMAA's passes are skipped the same way and the blend copies the composite.
-// Shaders are known by the FNV-1a hash of their SPIR-V, as vk_dump.c names them (this runtime's translator's); a
-// translator change gives other hashes and SMAA then stays on, which the log says once.
-#define SMAA_EDGES 0xf1ab7ad6c8883a54ull
-#define SMAA_WEIGHTS 0x62325fa84d2ad3cbull
-
-static uint64_t spirv_hash(const GfxShader *s) {
-    static struct { const GfxShader *s; uint64_t h; } tab[8192];
-    uintptr_t k = ((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;
-    for (uint32_t i = 0, j = (uint32_t)(k >> 51); i < 8192; i++, j = (j + 1) & 8191) {
-        if (tab[j].s == s) return tab[j].h;
-        if (!tab[j].s) {
-            uint64_t words = 0, h = 0xcbf29ce484222325ull;
-            const uint8_t *b = (const uint8_t *)gfx_shader_spirv(s, &words);
-            for (uint64_t n = 0; b && n < words * 4; n++) h = (h ^ b[n]) * 0x100000001b3ull;
-            tab[j].s = s, tab[j].h = h;
-            return h;
-        }
-    }
-    return 0;   // table full: no skip
-}
+// Match guest shader inputs across host translator versions. The edge shader has two binding variants.
+static const uint8_t smaa_edges[32] = {
+    0xb3, 0x83, 0xe8, 0x01, 0xa3, 0x1e, 0x6d, 0xbf, 0xd4, 0x1b, 0xd2, 0x77, 0x25, 0xf6, 0xbd, 0xef,
+    0x98, 0x76, 0x97, 0x31, 0xd7, 0x49, 0xf4, 0xe8, 0xd1, 0xd6, 0x96, 0xf7, 0xbd, 0xc0, 0xbf, 0x85
+};
+static const uint8_t smaa_edges_alt[32] = {
+    0xb3, 0xb4, 0xd2, 0xe2, 0x24, 0xe0, 0x4b, 0xe5, 0xa4, 0xba, 0xe8, 0xb5, 0xd2, 0x01, 0x81, 0x75,
+    0xff, 0xea, 0xf7, 0xa6, 0x8e, 0x69, 0xc6, 0x13, 0xcd, 0x13, 0xb4, 0x8d, 0xde, 0x31, 0xf2, 0xea
+};
+static const uint8_t smaa_weights[32] = {
+    0xa1, 0xe3, 0x3c, 0xf1, 0xa8, 0xd4, 0xa2, 0xe5, 0x27, 0x9c, 0xc7, 0x2c, 0x3a, 0x14, 0x67, 0x84,
+    0xfa, 0x19, 0x00, 0xcb, 0x8b, 0x79, 0x07, 0x7f, 0x0b, 0x9b, 0xef, 0xf4, 0x58, 0xa3, 0x72, 0x1d
+};
 
 int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
     static int found, reported;
@@ -1813,18 +1808,19 @@ int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
     // SMAA comes after the AA point; only a resolved frame skips it, or every frame with anti_aliasing = off and no
     // upscaler running
     if (!fs || !(D.resolved || (!dl_active() && !cfg_smaa()))) return 0;
-    if (!found && !reported && D.evals - evals_seen > 3600) {
+    if (found != 3 && !reported && D.evals - evals_seen > 3600) {
         reported = 1;
-        rt_log("dlaa: no draw of the game's SMAA found in %llu frames (its fragment shaders have other hashes): SMAA "
-               "stays on over the temporal AA", (unsigned long long)(D.evals - evals_seen));
+        rt_log("dlaa: incomplete SMAA match after %llu frames: "
+               "edge/weight match mask %d", (unsigned long long)(D.evals - evals_seen), found);
     }
     if (!evals_seen) evals_seen = D.evals;
-    uint64_t h = spirv_hash(fs);
-    int edges = h == SMAA_EDGES, weights = h == SMAA_WEIGHTS;
-    if ((edges || weights) && !found) {
-        found = 1;
-        rt_log("dlaa: the game's SMAA is skipped while the temporal AA runs (fragment shader %016llx)",
-               (unsigned long long)h);
+    const uint8_t *id = gfx_shader_input_id(fs);
+    int edges = !memcmp(id, smaa_edges, 32) || !memcmp(id, smaa_edges_alt, 32);
+    int weights = !memcmp(id, smaa_weights, 32);
+    int match = edges | (weights << 1);
+    if (match && !(found & match)) {
+        found |= match;
+        rt_log("dlaa: %s", edges ? "skipping SMAA edge detection" : "clearing SMAA blend weights");
     }
     if (edges) return 1;
     if (weights) {   // zero weights: the blending pass passes the picture through

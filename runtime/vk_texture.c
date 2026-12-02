@@ -26,6 +26,9 @@
 #include "nvn_tex.h"
 #include "tex.h"
 #include "vk.h"
+#ifdef __APPLE__
+#include <vulkan/vulkan_metal.h>
+#endif
 #include "vk_exec.h"
 #include "platform/platform.h"
 
@@ -838,6 +841,16 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
                                       .viewFormatCount = listed_fmts[1] ? 2 : 1, .pViewFormats = listed_fmts};
     int listed = !ds && !block_views && !contact && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                  target_compression() && !nvn_hm_get(&no_list, k);
+    int metal_exportable = 0;
+#ifdef __APPLE__
+    VkExportMetalObjectCreateInfoEXT metal = {.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT};
+    metal_exportable = c->has_metal_objects && type == VK_IMAGE_TYPE_2D && layers == 1 && samples == 1 &&
+        (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+        (f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f.vk == VK_FORMAT_R16G16B16A16_SFLOAT ||
+         f.vk == VK_FORMAT_D32_SFLOAT || f.vk == VK_FORMAT_D32_SFLOAT_S8_UINT);
+    if (metal_exportable) metal.pNext = ci.pNext, ci.pNext = &metal;
+#endif
     if (listed) fl.pNext = ci.pNext, ci.pNext = &fl;
     Tex *e = calloc(1, sizeof *e);
     if (!e) rt_fatal("vk: out of memory for a texture");
@@ -846,6 +859,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     e->f = f;
     e->last_use = submit_epoch;
     e->pub.addr = k->addr;
+    e->pub.metal_exportable = (uint8_t)metal_exportable;
     e->pub.format_list = (uint8_t)listed;
     e->bc_gen = bc_verdict >= 0 ? bc_gen : 0;
     VkImage img = VK_NULL_HANDLE;

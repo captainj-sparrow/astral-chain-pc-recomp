@@ -429,6 +429,14 @@ msgctxt "UI_MENU_AO_GI"
 msgid "High + bounce light (demanding)"
 msgstr "Высокое + непрямой свет (ресурсоёмко)"
 
+msgctxt "UI_MENU_AO_RESOLUTION"
+msgid "Ambient lighting resolution"
+msgstr "Разрешение фонового освещения"
+
+msgctxt "UI_MENU_AO_RESOLUTION_DESC"
+msgid "Fraction of scene width and height used for ambient occlusion and bounce light. Lower values save GPU time and soften fine lighting detail."
+msgstr "Доля ширины и высоты кадра для расчёта фонового затенения и отражённого света. Меньшие значения сокращают время обработки на видеокарте и сглаживают мелкие детали освещения."
+
 msgctxt "UI_MENU_UPSCALING"
 msgid "Upscaler"
 msgstr "Апскейлер"

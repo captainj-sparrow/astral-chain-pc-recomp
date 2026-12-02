@@ -28,6 +28,7 @@ struct MfxSlot {
     int active;
     uint32_t w, h, ow, oh;
     int hdr;
+    MTLPixelFormat color_format, depth_format;
     int staged_init;               // 1 once color_img and depth_img have been transitioned out of UNDEFINED
     uint64_t used;
     id<MTLFXTemporalScaler> scaler;
@@ -56,12 +57,13 @@ struct MfxDead {
 };
 
 static struct {
-    int inited, available, failed;
+    int inited, available, failed, direct_inputs;
     PFN_vkExportMetalObjectsEXT export_fn;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     VkSemaphore sem;               // timeline semaphore backed by MTLSharedEvent
     id<MTLSharedEvent> event;
+    MfxSlot *history;
     uint64_t sem_val;
     uint64_t clock;
     MfxSlot slots[MFX_CTX_MAX];
@@ -146,6 +148,7 @@ static void sweep(int all) {
 
 static void retire_slot(MfxSlot *s) {
     if (!s->active) return;
+    if (M.history == s) M.history = NULL;
     int idx = -1;
     for (int i = 0; i < MFX_DEAD_MAX; i++) {
         if (!M.dead[i].active) { idx = i; break; }
@@ -186,14 +189,16 @@ static void retire_slot(MfxSlot *s) {
     s->used = 0;
 }
 
-static MfxSlot *slot_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int hdr, int sync_init) {
+static MfxSlot *slot_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int hdr,
+                         MTLPixelFormat color, MTLPixelFormat depth, int sync_init) {
     int free_idx = -1, lru = 0;
     M.clock++;
     for (int i = 0; i < MFX_CTX_MAX; i++) {
         if (M.slots[i].active && M.slots[i].w == w && M.slots[i].h == h &&
-            M.slots[i].ow == ow && M.slots[i].oh == oh && M.slots[i].hdr == hdr) {
+            M.slots[i].ow == ow && M.slots[i].oh == oh && M.slots[i].hdr == hdr &&
+            M.slots[i].color_format == color && M.slots[i].depth_format == depth) {
             M.slots[i].used = M.clock;
-            return &M.slots[i];
+            return M.slots[i].scaler ? &M.slots[i] : NULL;
         }
         if (!M.slots[i].active && free_idx < 0) free_idx = i;
         if (M.slots[i].used < M.slots[lru].used) lru = i;
@@ -213,8 +218,8 @@ static MfxSlot *slot_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int h
         desc.inputHeight = h;
         desc.outputWidth = ow;
         desc.outputHeight = oh;
-        desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
-        desc.depthTextureFormat = MTLPixelFormatR32Float;
+        desc.colorTextureFormat = color;
+        desc.depthTextureFormat = depth;
         desc.motionTextureFormat = MTLPixelFormatRG16Float;
         desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
         desc.autoExposureEnabled = hdr ? YES : NO;
@@ -222,37 +227,9 @@ static MfxSlot *slot_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int h
         desc.requiresSynchronousInitialization = sync_init ? YES : NO;
         scaler = [desc newTemporalScalerWithDevice:M.device];
     }
-    if (!scaler) {
-        rt_log("metalfx: newTemporalScalerWithDevice failed for %ux%u to %ux%u (%s)",
-               w, h, ow, oh, hdr ? "linear" : "LDR");
-        return NULL;
-    }
-    // Staging inputs: color (RGBA16F) and depth (R32F), plus a device-local buffer for depth-aspect extraction.
-    const VkImageUsageFlags img_u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (!create_export_image(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, img_u,
-                             &s->color_img, &s->color_mem, &s->color_tex) ||
-        !create_export_image(w, h, VK_FORMAT_R32_SFLOAT, img_u,
-                             &s->depth_img, &s->depth_mem, &s->depth_tex)) {
-        rt_log("metalfx: staging image creation failed (%ux%u)", w, h);
-        s->scaler = scaler;
-        s->active = 1;
-        retire_slot(s);
-        return NULL;
-    }
-    VkBufferCreateInfo bi = {};
-    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size = (VkDeviceSize)w * h * 4;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    VmaAllocationCreateInfo bai = {};
-    bai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateBuffer(vk_ctx()->vma, &bi, &bai, &s->depth_buf, &s->depth_buf_mem, NULL) != VK_SUCCESS) {
-        rt_log("metalfx: depth staging buffer creation failed (%ux%u)", w, h);
-        s->scaler = scaler;
-        s->active = 1;
-        retire_slot(s);
-        return NULL;
-    }
+    // Cache rejected descriptors as well, so an unsupported native format only tries once per slot.
+    s->color_format = color;
+    s->depth_format = depth;
     s->scaler = scaler;
     s->w = w;
     s->h = h;
@@ -262,6 +239,36 @@ static MfxSlot *slot_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int h
     s->staged_init = 0;
     s->used = M.clock;
     s->active = 1;
+    if (!scaler) {
+        if (depth == MTLPixelFormatR32Float) s->active = 0;
+        rt_log("metalfx: newTemporalScalerWithDevice failed for %ux%u to %ux%u (%s)",
+               w, h, ow, oh, hdr ? "linear" : "LDR");
+        return NULL;
+    }
+    if (depth == MTLPixelFormatR32Float) {
+        // Staging inputs: color (RGBA16F) and depth (R32F), plus a device-local buffer for depth-aspect extraction.
+        const VkImageUsageFlags img_u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (!create_export_image(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, img_u,
+                                 &s->color_img, &s->color_mem, &s->color_tex) ||
+            !create_export_image(w, h, VK_FORMAT_R32_SFLOAT, img_u,
+                                 &s->depth_img, &s->depth_mem, &s->depth_tex)) {
+            rt_log("metalfx: staging image creation failed (%ux%u)", w, h);
+            retire_slot(s);
+            return NULL;
+        }
+        VkBufferCreateInfo bi = {};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = (VkDeviceSize)w * h * 4;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo bai = {};
+        bai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateBuffer(vk_ctx()->vma, &bi, &bai, &s->depth_buf, &s->depth_buf_mem, NULL) != VK_SUCCESS) {
+            rt_log("metalfx: depth staging buffer creation failed (%ux%u)", w, h);
+            retire_slot(s);
+            return NULL;
+        }
+    }
     rt_log("metalfx: temporal scaler %ux%u to %ux%u (%s colour, sync %d) created in %.1f ms",
            w, h, ow, oh, hdr ? "linear" : "LDR", sync_init, (double)(plat_now_ns() - t0) / 1e6);
     return s;
@@ -340,6 +347,7 @@ extern "C" void vk_metalfx_init(void) {
             M.queue = nil;
             return;
         }
+        M.direct_inputs = rt_knob("METALFX_DIRECT_INPUTS", "1");
         M.available = 1;
         float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:M.device];
         float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:M.device];
@@ -354,30 +362,14 @@ extern "C" void vk_metalfx_warm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh
     if (!vk_metalfx_available() || !w || !h) return;
     if (!ow) ow = w;
     if (!oh) oh = h;
-    if (!slot_for(w, h, ow, oh, hdr, 1))
+    if (M.direct_inputs && slot_for(w, h, ow, oh, hdr, MTLPixelFormatRG11B10Float, MTLPixelFormatDepth32Float_Stencil8, 1))
+        return;
+    if (!slot_for(w, h, ow, oh, hdr, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float, 1))
         rt_log("metalfx: pre-warm failed for %ux%u to %ux%u (will retry on first frame)", w, h, ow, oh);
 }
 
-extern "C" int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e) {
-    if (!vk_metalfx_available() || !cb_io || !*cb_io || !e) return 0;
-    uint32_t w = e->w, h = e->h, ow = e->ow ? e->ow : w, oh = e->oh ? e->oh : h;
-    MfxSlot *s = slot_for(w, h, ow, oh, e->hdr, 0);
-    if (!s) {
-        M.failed = 1;
-        return 0;
-    }
-    id<MTLTexture> mv_tex = export_texture(e->mv);
-    id<MTLTexture> out_tex = export_texture(e->out);
-    if (!mv_tex || !out_tex) {
-        rt_log("metalfx: could not export mv (%p) or out (%p) MTLTexture: MetalFX off for this run",
-               (__bridge void *)mv_tex, (__bridge void *)out_tex);
-        M.failed = 1;
-        return 0;
-    }
-
-    // Record staging copies directly into *cb_io (vk_dlaa.c already drained the recorder thread).
-    // Parenthesizing vkCmd* bypasses vk_rec.h's macros so all commands go directly into cb in exact order.
-    VkCommandBuffer cb = *cb_io;
+static void stage_inputs(VkCommandBuffer cb, MfxSlot *s, const MetalFxEval *e) {
+    uint32_t w = e->w, h = e->h;
     if (!s->staged_init) {
         VkImageMemoryBarrier2 ib[2] = {};
         VkImage imgs[2] = {s->color_img, s->depth_img};
@@ -401,7 +393,7 @@ extern "C" int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e)
         s->staged_init = 1;
     }
 
-    // 1. Copy/convert scene color (any format, level, layer) -> RGBA16F staging image.
+    // Copy/convert scene color (any format, level, layer) -> RGBA16F staging image.
     VkImageBlit blit = {};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, e->color.level, e->color.layer, 1};
     blit.srcOffsets[1] = {(int32_t)w, (int32_t)h, 1};
@@ -410,7 +402,7 @@ extern "C" int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e)
     (vkCmdBlitImage)(cb, e->color.image, VK_IMAGE_LAYOUT_GENERAL,
                      s->color_img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
 
-    // 2. Extract depth aspect (works for both D32_SFLOAT_S8_UINT and D32_SFLOAT) -> depth_buf -> R32F staging image.
+    // Extract depth aspect (works for both D32_SFLOAT_S8_UINT and D32_SFLOAT) -> depth_buf -> R32F staging image.
     VkBufferImageCopy d2b = {};
     d2b.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, e->depth.level, e->depth.layer, 1};
     d2b.imageExtent = {w, h, 1};
@@ -432,47 +424,94 @@ extern "C" int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e)
     b2d.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b2d.imageExtent = {w, h, 1};
     (vkCmdCopyBufferToImage)(cb, s->depth_buf, s->depth_img, VK_IMAGE_LAYOUT_GENERAL, 1, &b2d);
+}
 
-    // 3. Submit pre-MetalFX commands signalling M.sem = sig_val, and arm the next Vulkan submit to wait on wait_val.
+static id<MTLTexture> scene_texture(const MetalFxImage *image, uint32_t w, uint32_t h) {
+    if (!M.direct_inputs || !image->exportable || image->level || image->layer) return nil;
+    id<MTLTexture> tex = export_texture(image->image);
+    if (tex.textureType != MTLTextureType2D || tex.width != w || tex.height != h ||
+        !(tex.usage & MTLTextureUsageShaderRead)) return nil;
+    switch (image->format) {
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return tex.pixelFormat == MTLPixelFormatRG11B10Float ? tex : nil;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: return tex.pixelFormat == MTLPixelFormatRGBA16Float ? tex : nil;
+        case VK_FORMAT_D32_SFLOAT: return tex.pixelFormat == MTLPixelFormatDepth32Float ? tex : nil;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT: return tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? tex : nil;
+        default: return nil;
+    }
+}
+
+static int evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e) {
+    if (!vk_metalfx_available() || !cb_io || !*cb_io || !e) return 0;
+    uint32_t w = e->w, h = e->h, ow = e->ow ? e->ow : w, oh = e->oh ? e->oh : h;
+    id<MTLTexture> color = scene_texture(&e->color, w, h);
+    id<MTLTexture> depth = scene_texture(&e->depth, w, h);
+    MfxSlot *s = NULL;
+    if (color && depth) s = slot_for(w, h, ow, oh, e->hdr, color.pixelFormat, depth.pixelFormat, 0);
+    bool direct = s && (color.usage & s->scaler.colorTextureUsage) == s->scaler.colorTextureUsage &&
+                       (depth.usage & s->scaler.depthTextureUsage) == s->scaler.depthTextureUsage;
+    if (!direct) s = slot_for(w, h, ow, oh, e->hdr, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float, 0);
+    if (!s) {
+        M.failed = 1;
+        return 0;
+    }
+    id<MTLTexture> mv_tex = export_texture(e->mv);
+    id<MTLTexture> out_tex = export_texture(e->out);
+    if (!mv_tex || !out_tex) {
+        rt_log("metalfx: could not export mv (%p) or out (%p) MTLTexture: MetalFX off for this run",
+               (__bridge void *)mv_tex, (__bridge void *)out_tex);
+        M.failed = 1;
+        return 0;
+    }
+
+    if (!direct) stage_inputs(*cb_io, s, e);
+
+    // Submit pre-MetalFX commands signalling M.sem = sig_val, and arm the next Vulkan submit to wait on wait_val.
     uint64_t sig_val = ++M.sem_val;
     uint64_t wait_val = ++M.sem_val;
     *cb_io = vk_sync_split_ex(M.sem, sig_val, M.sem, wait_val);
 
-    // 4. Encode MetalFX onto MoltenVK's MTLCommandQueue between sig_val and wait_val.
-    @autoreleasepool {
-        vk_queue_lock();
-        id<MTLCommandBuffer> mcb = [M.queue commandBuffer];
-        if (!mcb) {
-            vk_queue_unlock();
-            rt_log("metalfx: commandBuffer allocation failed: MetalFX off for this run");
-            // Still signal wait_val from CPU so the next Vulkan submit does not deadlock on M.sem.
-            M.event.signaledValue = wait_val;
-            M.failed = 1;
-            return 0;
-        }
-        [mcb encodeWaitForEvent:M.event value:sig_val];
-
-        id<MTLFXTemporalScaler> sc = s->scaler;
-        sc.colorTexture = s->color_tex;
-        sc.depthTexture = s->depth_tex;
-        sc.motionTexture = mv_tex;
-        sc.outputTexture = out_tex;
-        sc.inputContentWidth = w;
-        sc.inputContentHeight = h;
-        sc.jitterOffsetX = e->jx;
-        sc.jitterOffsetY = e->jy;
-        sc.motionVectorScaleX = 1.0f;
-        sc.motionVectorScaleY = 1.0f;
-        sc.depthReversed = NO;
-        sc.preExposure = 1.0f;
-        sc.reset = e->reset ? YES : NO;
-
-        [sc encodeToCommandBuffer:mcb];
-        [mcb encodeSignalEvent:M.event value:wait_val];
-        [mcb commit];
+    // Encode MetalFX onto MoltenVK's MTLCommandQueue between sig_val and wait_val.
+    vk_queue_lock();
+    id<MTLCommandBuffer> mcb = [M.queue commandBuffer];
+    if (!mcb) {
         vk_queue_unlock();
+        rt_log("metalfx: commandBuffer allocation failed: MetalFX off for this run");
+        // Still signal wait_val from CPU so the next Vulkan submit does not deadlock on M.sem.
+        M.event.signaledValue = wait_val;
+        M.failed = 1;
+        return 0;
     }
+    [mcb encodeWaitForEvent:M.event value:sig_val];
+
+    id<MTLFXTemporalScaler> sc = s->scaler;
+    sc.colorTexture = direct ? color : s->color_tex;
+    sc.depthTexture = direct ? depth : s->depth_tex;
+    sc.motionTexture = mv_tex;
+    sc.outputTexture = out_tex;
+    sc.inputContentWidth = w;
+    sc.inputContentHeight = h;
+    sc.jitterOffsetX = e->jx;
+    sc.jitterOffsetY = e->jy;
+    sc.motionVectorScaleX = 1.0f;
+    sc.motionVectorScaleY = 1.0f;
+    sc.depthReversed = NO;
+    sc.preExposure = 1.0f;
+    sc.reset = e->reset || M.history != s;
+    if (M.history != s) rt_log("metalfx: %s scene color and depth (%u, %u)",
+                               direct ? "direct" : "staged", e->color.format, e->depth.format);
+    M.history = s;
+
+    [sc encodeToCommandBuffer:mcb];
+    [mcb encodeSignalEvent:M.event value:wait_val];
+    [mcb commit];
+    vk_queue_unlock();
     return 1;
+}
+
+extern "C" int vk_metalfx_evaluate(VkCommandBuffer *cb_io, const MetalFxEval *e) {
+    @autoreleasepool {
+        return evaluate(cb_io, e);
+    }
 }
 
 extern "C" void vk_metalfx_sweep(void) {

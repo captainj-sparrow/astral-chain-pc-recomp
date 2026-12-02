@@ -429,6 +429,14 @@ msgctxt "UI_MENU_AO_GI"
 msgid "High + bounce light (demanding)"
 msgstr "Alta + luz indireta (pesada)"
 
+msgctxt "UI_MENU_AO_RESOLUTION"
+msgid "Ambient lighting resolution"
+msgstr "Resolução da iluminação ambiente"
+
+msgctxt "UI_MENU_AO_RESOLUTION_DESC"
+msgid "Fraction of scene width and height used for ambient occlusion and bounce light. Lower values save GPU time and soften fine lighting detail."
+msgstr "Fração da largura e da altura da cena usada para a oclusão de ambiente e a luz refletida. Valores menores reduzem o tempo de processamento da GPU e suavizam os detalhes finos da iluminação."
+
 msgctxt "UI_MENU_UPSCALING"
 msgid "Upscaler"
 msgstr "Upscaler"

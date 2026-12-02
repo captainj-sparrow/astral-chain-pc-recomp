@@ -139,6 +139,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                   "2048x2048: sharper shadow edges and leaf shadows, for more video memory (about "
                                   "85 to 130 MiB at 2x, 340 to 520 MiB at 4x). Takes effect at the next start.",
     [UI_MENU_AO] = "Ambient occlusion",
+    [UI_MENU_AO_RESOLUTION] = "Ambient lighting resolution",
+    [UI_MENU_AO_RESOLUTION_DESC] = "Fraction of scene width and height used for ambient occlusion and bounce light. "
+                                   "Lower values save GPU time and soften fine lighting detail.",
     [UI_MENU_AO_DESC] = "Darkens creases, corners and the ground under characters and objects, where little of the "
                         "surrounding light reaches. High + bounce light also adds the light the surfaces on screen send "
                         "back to each other: a lit wall or floor brightens and tints what faces it, even from far away. "

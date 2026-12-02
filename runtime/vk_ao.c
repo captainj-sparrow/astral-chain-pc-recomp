@@ -25,7 +25,7 @@
 // made at their own size whatever the output resolution or upscaling mode (resolution.c), so the pass works at the size
 // of the targets it finds, ultrawide ones included: every length on screen is counted in heights of the target, and
 // where aspect = wide stretches an ultrawide view over a 16:9 target, ao.comp steps by the texel's shape in view space.
-// The occlusion is computed at half the target's resolution (AO_SCALE) with a pattern that stays put, with a temporal
+// The occlusion is computed at half the target's resolution by default with a pattern that stays put, with a temporal
 // upscaler too. Measured with FSR 3 in its quality mode (a 1696x954 scene for 2560x1440, a street at rest, the mean
 // change of the picture from one frame to the next): 2.3 without occlusion, 2.2 at half resolution with the pattern
 // fixed, 2.5 when the pattern turns every frame, 2.4 and 3.4 for the same two at the scene's full resolution, which
@@ -141,7 +141,6 @@
 #define Z_FORMAT VK_FORMAT_R32_SFLOAT   // ao_prep.comp: view z (storage support is mandatory)
 #define Z_LEVELS 4u           // mip levels of view z (ao_prep.comp builds 0..3 in one dispatch)
 #define AO_RADIUS 1.5f        // world radius of the search, metres: reaches under cars and along walls
-#define AO_SCALE 2u           // light-target pixels per occlusion texel, each way
 #define AO_REACH 4.0f         // the search covers at most 1/AO_REACH of the picture's height: close surfaces, close-ups
 #define AO_GLOW_LO 6.0f       // without the game's ambient light: light this many times the picture's typical
 #define AO_GLOW_HI 24.0f      // brightness starts to lose its occlusion, and this many times has none (ao_blur.comp)
@@ -185,6 +184,7 @@ struct Amb {
 
 static struct {
     // settings
+    uint32_t scale;            // light-target pixels per occlusion texel, each way
     int level;                 // 0 off, 1 low, 2 high, 3 gi (high and the radiance cascades, vk_rc.c)
     int debug;                 // AC_AO_DEBUG: 1 the factor alone, 2 the surface's share alone, 3 no fog kept
     int rc_view, rc_cascade;   // AC_RC_DEBUG (RC_VIEW_*), AC_RC_DEBUG_CASCADE (-1: all of them)
@@ -198,7 +198,7 @@ static struct {
     VkDescriptorSetLayout dsl_c, dsl_prep, dsl_src, dsl_mip, dsl_b, dsl_a;
     VkPipelineLayout lay_c, lay_prep, lay_src, lay_mip, lay_b, lay_a;
     VkPipeline comp[4];        // ao_prep, ao_meter, ao_src, ao_mip
-    VkPipeline gather[2], blurp[2];   // ao.comp and ao_blur.comp, [1] with the game's ambient light (LIT)
+    VkPipeline gather[2][2], blurp[2];   // ao.comp and ao_blur.comp, [1] with the game's ambient light (LIT)
     struct { VkFormat fmt; int debug; VkPipeline p; } apply[MAX_APPLY];
     int napply;
     // the images at the occlusion's resolution: view z (with Z_LEVELS mips), the occlusion, the factor on the light;
@@ -230,6 +230,9 @@ static void read_settings(void) {
     unsigned v = cfg_version();
     if (A.cfg_read && v == A.cfg_seen) return;
     A.cfg_read = 1, A.cfg_seen = v;
+    uint32_t scale = !strcmp(cfg_value("AC_AO_RESOLUTION"), "third") ? 3u : 2u;
+    if (scale != A.scale) A.logged = 0;
+    A.scale = scale;
     const char *q = cfg_value("AC_AO");
     int level = !strcmp(q, "gi") ? 3 : !strcmp(q, "high") ? 2 : !strcmp(q, "low") ? 1 : 0;
     const char *e = cfg_get("AC_AO_DEBUG");   // diagnostic: no settings row
@@ -289,12 +292,12 @@ static VkPipelineLayout pipe_layout(VkDevice d, VkDescriptorSetLayout *dsl, VkSh
 }
 
 // A compute pipeline of one of the steps; lit: the LIT specialization constant of ao.comp and ao_blur.comp.
-static VkPipeline comp_pipeline(const uint32_t *code, size_t size, VkPipelineLayout lay, int lit) {
+static VkPipeline comp_pipeline_variant(const uint32_t *code, size_t size, VkPipelineLayout lay, int lit, int high) {
     VkDevice d = vk_ctx()->device;
     VkShaderModule m = module(d, code, size);
-    VkBool32 value = lit ? VK_TRUE : VK_FALSE;
-    VkSpecializationMapEntry me = {0, 0, sizeof value};
-    VkSpecializationInfo sp = {1, &me, sizeof value, &value};
+    VkBool32 values[] = {lit != 0, high > 0};
+    VkSpecializationMapEntry entries[] = {{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    VkSpecializationInfo sp = {high >= 0 ? 2u : 1u, entries, sizeof values, values};
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
@@ -304,6 +307,10 @@ static VkPipeline comp_pipeline(const uint32_t *code, size_t size, VkPipelineLay
     VkResult r = m ? vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &ci, NULL, &p) : VK_ERROR_UNKNOWN;
     if (m) vkDestroyShaderModule(d, m, NULL);
     return r == VK_SUCCESS ? p : VK_NULL_HANDLE;
+}
+
+static VkPipeline comp_pipeline(const uint32_t *code, size_t size, VkPipelineLayout lay, int lit) {
+    return comp_pipeline_variant(code, size, lay, lit, -1);
 }
 
 static int init(void) {
@@ -348,10 +355,12 @@ static int init(void) {
     A.comp[2] = comp_pipeline(ao_src_spv, sizeof ao_src_spv, A.lay_src, 0);
     A.comp[3] = comp_pipeline(ao_mip_spv, sizeof ao_mip_spv, A.lay_mip, 0);
     for (int i = 0; i < 2; i++) {
-        A.gather[i] = comp_pipeline(ao_spv, sizeof ao_spv, A.lay_b, i);
+        for (int high = 0; high <= 1; high++)
+            A.gather[i][high] = comp_pipeline_variant(ao_spv, sizeof ao_spv, A.lay_b, i, high);
         A.blurp[i] = comp_pipeline(ao_blur_spv, sizeof ao_blur_spv, A.lay_b, i);
     }
-    if (!A.comp[0] || !A.comp[1] || !A.comp[2] || !A.comp[3] || !A.gather[0] || !A.gather[1] || !A.blurp[0] || !A.blurp[1]) {
+    if (!A.comp[0] || !A.comp[1] || !A.comp[2] || !A.comp[3] || !A.gather[0][0] || !A.gather[0][1] ||
+        !A.gather[1][0] || !A.gather[1][1] || !A.blurp[0] || !A.blurp[1]) {
         rt_log("vk: ambient occlusion off: its compute pipelines could not be created");
         return 0;
     }
@@ -777,7 +786,7 @@ static void run(VkExec *ex) {
         return;
     }
     const VkExecTarget *t = &A.light, *z = &A.depth;
-    uint32_t w = t->width, h = t->height, sc = AO_SCALE;
+    uint32_t w = t->width, h = t->height, sc = A.scale;
     uint32_t hw = (w + sc - 1) / sc, hh = (h + sc - 1) / sc, gx = (hw + 7) / 8, gy = (hh + 7) / 8;
     VkPipeline ap = apply_pipeline(t->format, A.debug == 1);
     if (!ap) return;
@@ -828,7 +837,7 @@ static void run(VkExec *ex) {
         {2.0f * n2v[0] / (float)hw, -2.0f * n2v[2] / (float)hh, n2v[1] - n2v[0], n2v[3] + n2v[2]},
         {(float)hw, (float)hh, 1.0f / aspect, (float)(A.z_levels - 1)},
         {AO_RADIUS, (float)(fabs(pj[5]) * 0.5 * hh / fabs(ws)), (float)hh / AO_REACH, AO_FADE},
-        {A.level >= 2 ? 3.0f : 2.0f, A.level >= 2 ? 5.0f : 4.0f, AO_THIN, 0},
+        {0, 0, AO_THIN, 0},
         {gm.factor, (float)(A.src_levels - 1), AO_CREDIT_LO, 1.0f / (AO_CREDIT_HI - AO_CREDIT_LO)}};
     for (int r = 0; r < 3; r++)   // the inverse view's rotation: rows 12-14 of the camera block
         for (int k = 0; k < 3; k++) pa.world[r][k] = cam[48 + 4 * r + k];
@@ -902,7 +911,7 @@ static void run(VkExec *ex) {
     // 2: the occlusion (without the ambient light, src_tex and amb_tex are not read)
     VkWriteDescriptorSet wg[4] = {W_IMG(0, S, &z_in), W_IMG(1, I, &occ_out), W_IMG(2, S, lit ? &src_in : &z_in),
                                   W_IMG(3, S, &amb_in)};
-    dispatch(ex, 2, A.gather[lit], wg, 4, &pa, sizeof pa, gx, gy);
+    dispatch(ex, 2, A.gather[lit][A.level >= 2], wg, 4, &pa, sizeof pa, gx, gy);
     // 6, 7 at the gi level: the radiance cascades and their resolve (vk_rc.c), whose g the blur applies; a debug view
     // replaces the factor in image 2 after the blur instead
     int rc_ran = 0, bounce = 0, rc_shown = 0;
@@ -1091,7 +1100,8 @@ void vk_ao_release(void) {
     for (int i = 0; i < 4; i++)
         if (A.comp[i]) vkDestroyPipeline(d, A.comp[i], NULL);
     for (int i = 0; i < 2; i++) {
-        if (A.gather[i]) vkDestroyPipeline(d, A.gather[i], NULL);
+        for (int high = 0; high <= 1; high++)
+            if (A.gather[i][high]) vkDestroyPipeline(d, A.gather[i][high], NULL);
         if (A.blurp[i]) vkDestroyPipeline(d, A.blurp[i], NULL);
     }
     if (A.trilinear) vkDestroySampler(d, A.trilinear, NULL);

@@ -31,6 +31,7 @@ static inline int nvn_gpu_only(uint64_t a) { return a - RT_GPU_VA_BASE < RT_GPU_
 // game's storage, the GPU address equals the guest address.
 
 typedef struct { NVNdevice *dev; pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;   FITS(buf_builder_t, NVNbufferBuilder);
+#define NVN_BUF_MAGIC MAGIC('B', 'U', 'F', 0)
 typedef struct { uint32_t magic; pool_t *pool; int64_t off; uint64_t size; } buf_t;           FITS(buf_t, NVNbuffer);
 typedef struct {                                           // NVNmappingRequest as main passes it (0x28 bytes)
     const NVNmemoryPool *physical_pool;                    // NULL unmaps
@@ -88,8 +89,8 @@ typedef struct { uint64_t dst, size; uint8_t data[]; } p_update_ub;   // OP_UPDA
 typedef struct { int32_t bits, pad; } p_barrier;           // OP_BARRIER: NVNbarrierBits
 typedef struct { uint64_t target; } p_jump;                // OP_JUMP / OP_CALL: next record / called recording
 // OP_DRAW_IDX_IND: DrawElementsIndirect; ind = GPU address of {count, instances, first index, base vertex, base
-// instance} (VkDrawIndexedIndirectCommand's layout), read by the GPU when the draw runs
-typedef struct { int32_t prim, itype; uint64_t ibuf, ind; } p_draw_idx_ind;
+// instance} (VkDrawIndexedIndirectCommand's layout), read by the GPU when the draw runs. index_bytes is the bound resource size, or 0 if unknown.
+typedef struct { int32_t prim, itype; uint64_t ibuf, ind, index_bytes; } p_draw_idx_ind;
 typedef struct { uint64_t ind, caller; } p_dispatch_ind;   // OP_DISPATCH_IND: ind = GPU address of the 3 group counts
 // OP_CLEAR_BUF: size bytes at addr filled with the 32-bit value in GPU order (ClearBuffer; ReportValue is a 4-byte one)
 typedef struct { uint64_t addr, size; uint32_t value, pad; } p_clear_buf;

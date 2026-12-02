@@ -19,7 +19,6 @@
 
 #define DEV_MAGIC MAGIC('D', 'E', 'V', 0)
 #define QUEUE_MAGIC MAGIC('Q', 'U', 'E', 'U')
-#define BUF_MAGIC MAGIC('B', 'U', 'F', 0)
 #define SYNC_MAGIC MAGIC('S', 'Y', 'N', 'C')
 #define EVENT_MAGIC MAGIC('E', 'V', 'N', 'T')
 
@@ -432,7 +431,7 @@ NVN_API(nvnBufferInitialize) {
         ret_x(c, 0);
         return;
     }
-    *o = (buf_t){BUF_MAGIC, s->pool, s->off, s->size};
+    *o = (buf_t){NVN_BUF_MAGIC, s->pool, s->off, s->size};
     ret_x(c, 1);
 }
 // void nvnBufferFinalize(NVNbuffer *b)

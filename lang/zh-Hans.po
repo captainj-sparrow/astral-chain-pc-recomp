@@ -430,6 +430,14 @@ msgctxt "UI_MENU_AO_GI"
 msgid "High + bounce light (demanding)"
 msgstr "高 + 间接光照（高负载）"
 
+msgctxt "UI_MENU_AO_RESOLUTION"
+msgid "Ambient lighting resolution"
+msgstr "环境光照分辨率"
+
+msgctxt "UI_MENU_AO_RESOLUTION_DESC"
+msgid "Fraction of scene width and height used for ambient occlusion and bounce light. Lower values save GPU time and soften fine lighting detail."
+msgstr "计算环境光遮蔽和反弹光时使用的场景宽高比例。降低该值可缩短 GPU 处理时间，但会使细微的光照变化变得柔和。"
+
 msgctxt "UI_MENU_UPSCALING"
 msgid "Upscaler"
 msgstr "超分辨率"

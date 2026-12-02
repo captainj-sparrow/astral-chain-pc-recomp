@@ -459,6 +459,7 @@ typedef struct {
     uint8_t skip;                  // AC_TEX_MIP_SKIP: the game's levels below this one are not in the image (vk_texture.c
                                    // mip_skip_of). Image level i holds the game's level i + skip; width, height and
                                    // levels above are the image's.
+    uint8_t metal_exportable;      // the backing image permits VK_EXT_metal_objects texture export
     uint8_t format_list;           // made with a format list (AC_TARGET_COMPRESSION): views take `format` or view_twin;
                                    // a view in another format makes it again without one (vk_texture_unlist)
     VkFormat view_twin;            // format_list: the listed sRGB or UNORM twin of `format`, or VK_FORMAT_UNDEFINED

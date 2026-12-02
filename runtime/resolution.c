@@ -271,20 +271,20 @@ static void res_shadow_range(void) {
 // Game versions without TotK's output patch set (1.0.1): the res set (recomp/patches-v101.txt) reads the output size
 // from the patch page (+32 width, +36 height, u32; rt_res_* below) at the sites that hold the game's render size, so
 // output_res takes a size as in the TotK Recomp, here any 16:9 one of 32n x 18n: 1920x1080 by default, 1280x720 for
-// GPUs that cannot hold 1080p, up to 3840x2160 (res_size). Above 1080p's pixel count the game's render-target budget
+// GPUs that cannot hold 1080p, up to 5120x2880 (res_size). Above 1080p's pixel count the game's render-target budget
 // (main+0x40e0b0, 310 MiB, which 1080p fills to 304) grows with the pixels (res_budget), so does the GRAPHIC BUFFER
 // heap (res_gbuf_extra), and the process heap grows by both amounts, as they are carved from it
 // (res_output_extra_bytes). AC_RES1062=1 still asks for the community 1062p set instead.
 #define RES_PAGE 32
 #define RES_BUDGET_GAME (310ull << 20)   // the game's own render-target budget, 0x13600000
-#define RES_PIXELS_MAX (3840ull * 2160)  // the most the process heap's 4 GiB (memory.c HEAP_CAP) leaves room for
+#define RES_PIXELS_MAX (5120ull * 2880)
 
 // TotK's output and scene sets (patches-v121.txt, patches-v143.txt) make the game read any output size from the patch
 // page, with the grown HeapDef table (res_init below); without them the res set does.
 static int output_set(void) { return rt_patch_set("output") >= 0; }
 
 // The output size output_res asks for on 1.0.1, decided once (mem_init sizes the pool before the sets are switched):
-// 32n x 18n from 1280x720 (n = 40) to 3840x2160 (n = 120); else 1920x1080. Other shapes and sizes off that grid fail:
+// 32n x 18n from 1280x720 (n = 40) to 5120x2880 (n = 160); else 1920x1080. Other shapes and sizes off that grid fail:
 // 1280x800 lost the device in the first gameplay frames (a device fault in a shader, as scene sizes off the grid did
 // in the temporal-upscaling work), and in handheld, where the scene targets are 1280x720, a 1280-wide output makes the
 // ladder's cmp take the docked entries for them, so a level's target is never made and loading a save reads through
@@ -410,7 +410,7 @@ static void res_size(unsigned *w, unsigned *h) {
             rt_log("resolution: output_res auto: %ux%u for a %d-line %s%s", sw, sh, screen,
                    cfg_bool("AC_FULLSCREEN") ? "screen" : "window", temporal ? " with an upscaler from the start" : "");
         } else if (!res_output_grid(o, &sw, &sh) && strcmp(o, "1920x1080")) {
-            rt_log("resolution: output_res = %s is not auto or a 16:9 size of 32n x 18n from 1280x720 to 3840x2160; "
+            rt_log("resolution: output_res = %s is not auto or a 16:9 size of 32n x 18n from 1280x720 to 5120x2880; "
                    "1920x1080", o);
         }
         size_h = sh, size_w = sw;
@@ -532,7 +532,7 @@ static struct {
 // crashed loading a save (main+0x9d0df0, issues #25 and #38). At 1920x1080: 1280x720, 1120x630, 960x540, 640x360.
 static double mode_share(const char *m) {
     static const struct { const char *name; double k; } modes[] = {
-        {"quality", 2.0 / 3.0}, {"balanced", 0.58}, {"performance", 0.5}, {"ultra_performance", 1.0 / 3.0}};
+        {"75", 0.75}, {"quality", 2.0 / 3.0}, {"balanced", 0.58}, {"performance", 0.5}, {"ultra_performance", 1.0 / 3.0}};
     for (size_t i = 0; i < sizeof modes / sizeof *modes; i++)
         if (!strcmp(m, modes[i].name)) return modes[i].k;
     return 0;

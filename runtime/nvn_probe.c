@@ -478,6 +478,18 @@ static uint64_t record_all(void) {
     REC(OP_PRIM_RESTART, CALL(nvnCommandBufferSetPrimitiveRestart, U(c), 1, 0xffff));
     REC(OP_DRAW_IDX_IND, CALL(nvnCommandBufferDrawElementsIndirect, U(c), NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT,
                               0x8000, 0xc000));
+    if (rt_game_version == 101) {
+        buf_t indices = {NVN_BUF_MAGIC, P(), 0x8000, 228};
+        uint64_t resource[7] = {[0x18 / 8] = U(&indices), [0x30 / 8] = U(pmem) + 0x8000};
+        uint64_t context[31] = {[0xf0 / 8] = U(resource)};
+        uint64_t prev_lr = cpu.x[30], prev_x20 = cpu.x[20];
+        cpu.x[30] = 0x70009d2e20ull;
+        cpu.x[20] = U(context);
+        REC(OP_DRAW_IDX_IND, CALL(nvnCommandBufferDrawElementsIndirect, U(c), NVN_DRAW_PRIMITIVE_TRIANGLES,
+                                  NVN_INDEX_TYPE_UNSIGNED_INT, U(pmem) + 0x8000, 0xc000));
+        cpu.x[30] = prev_lr;
+        cpu.x[20] = prev_x20;
+    }
     REC(OP_DISPATCH_IND, CALL(nvnCommandBufferDispatchComputeIndirect, U(c), 0xc100));
     REC(OP_CLEAR_BUF, CALL(nvnCommandBufferClearBuffer, U(c), 0xc200, 0x40, 0xdeadbeef));
     REC(OP_CLEAR_BUF, CALL(nvnCommandBufferReportValue, U(c), 0x1234, 0xc300));
@@ -698,8 +710,10 @@ static void parse_all(uint64_t h) {
         }
         case OP_DRAW_IDX_IND: {
             const p_draw_idx_ind *p = a;
-            CHECK(p->prim == NVN_DRAW_PRIMITIVE_TRIANGLES && p->itype == NVN_INDEX_TYPE_UNSIGNED_INT && p->ibuf == 0x8000 && p->ind == 0xc000,
+            CHECK(p->prim == NVN_DRAW_PRIMITIVE_TRIANGLES && p->itype == NVN_INDEX_TYPE_UNSIGNED_INT && p->ind == 0xc000,
                   "DRAW_IDX_IND payload");
+            CHECK((p->ibuf == 0x8000 && p->index_bytes == 0) ||
+                      (p->ibuf == U(pmem) + 0x8000 && p->index_bytes == 228), "DRAW_IDX_IND index buffer extent");
             break;
         }
         case OP_DISPATCH_IND: CHECK(((const p_dispatch_ind *)a)->ind == 0xc100, "DISPATCH_IND payload"); break;

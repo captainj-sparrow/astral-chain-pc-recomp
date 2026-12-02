@@ -1150,7 +1150,7 @@ VkRect2D vk_exec_scissor(const VkExec *ex) {
     if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
     double k = ex->pass_scale > 1.0f ? ex->pass_scale : 1.0;
     int64_t x0 = llround(ex->scissor.x * k), y0 = llround(ex->scissor.y * k);
-    int64_t x1 = llround((ex->scissor.x + ex->scissor.w) * k), y1 = llround((ex->scissor.y + ex->scissor.h) * k);
+    int64_t x1 = llround(((int64_t)ex->scissor.x + ex->scissor.w) * k), y1 = llround(((int64_t)ex->scissor.y + ex->scissor.h) * k);
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -1168,10 +1168,10 @@ VkRect2D vk_exec_scissor(const VkExec *ex) {
 static int whole_target(const VkExec *ex, const VkExecTarget *t) {
     // vkCmdClear*Image addresses a 3D level whole, not one depth plane: slices of a 3D target clear in a pass; it
     // cannot clear a compressed image: views of BC blocks clear in a pass too
-    if (ex->in_pass || t->is3d || t->blocks || t->width != ex->pass_w || t->height != ex->pass_h) return 0;
-    if (!ex->has_scissor) return 1;
-    const p_scissor *s = &ex->scissor;
-    return s->x <= 0 && s->y <= 0 && (int64_t)s->x + s->w >= t->width && (int64_t)s->y + s->h >= t->height;
+    if (ex->in_pass || t->is3d || t->blocks || t->width != ex->pass_w || t->height != ex->pass_h ||
+        t->layers != ex->pass_layers) return 0;
+    VkRect2D rect = vk_exec_scissor(ex);   // includes the same shadow-map scaling as an attachment clear
+    return rect.extent.width == t->width && rect.extent.height == t->height;
 }
 
 // AC_CLEAR_LOAD (default 1; 0 records every whole-target clear at once, as before; ab alternates with the AC_AB

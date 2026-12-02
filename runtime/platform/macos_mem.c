@@ -41,14 +41,14 @@
 #define PG 4096ull
 #define PS_LIMIT (1ull << 39)
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
-enum { HS_LOCK = 1, HS_MAPPED = 2, HS_WATCH = 4, HS_OPEN = 8 };   // HS_OPEN: written since it was last armed
+enum { HS_LOCK = 1, HS_MAPPED = 2, HS_WATCH = 4, HS_OPEN = 8, HS_DIRTY = 16 };   // HS_OPEN: written since it was last armed
 #define RUN_MAX 4096u   // host pages one mapping change locks at a time
 #define SNAP_MAX 32768u // snapshot slots: 512 MiB reserved, backed as used
 
 static uint8_t *pstate;            // per 4 KiB page below PS_LIMIT
 static uint8_t *hstate;            // per host page below PS_LIMIT: HS_*
 static uint64_t hpg, hsh, nsub;    // host page size, its log2, 4 KiB pages per host page
-static uint8_t *wdirty;            // per 4 KiB page: its bytes changed since the last reset (settled, see settle)
+static uint8_t *wdirty;            // per 4 KiB page: its bytes changed since the last reset (settled by settle_run)
 static uint32_t *hsnap;            // per host page: its snapshot slot + 1, 0 for none
 static uint8_t *snaps;             // the snapshot slots
 static uint32_t snap_free[SNAP_MAX], snap_nfree, snap_next;
@@ -154,17 +154,27 @@ static void open_page(uint64_t h) {
     hs_set(h, HS_OPEN);
 }
 
-// Host page h written since it was armed: arms it again, then records which of its 4 KiB pages changed in wdirty and
-// drops the snapshot. A host page that cannot be read (inaccessible meanwhile) counts as written whole: reading it
-// here would fault into the handler, which waits for this lock.
-static void settle(uint64_t h) {
-    if (!(hstate[h] & HS_OPEN)) return;
-    hs_clear(h, HS_OPEN);
-    hosts_apply(h, h + 1);
-    const uint8_t *snap = host_prot(h) != PROT_NONE ? snap_of(h) : NULL;
-    for (uint64_t i = 0; i < nsub; i++)
-        if (!snap || memcmp((const void *)(uintptr_t)((h << hsh) + i * PG), snap + i * PG, PG)) wdirty[h * nsub + i] = 1;
-    snap_drop(h);
+// After re-arming the locked pages, compare against their snapshots. HS_DIRTY keeps partial or
+// capacity-limited resets visible to later queries without scanning wdirty on every clean page.
+static void settle_run(uint64_t first, uint64_t end) {
+    for (uint64_t h = first; h < end; h++) {
+        hs_set(h, HS_DIRTY);
+        hs_clear(h, HS_OPEN);
+    }
+    if (!hosts_apply(first, end)) {   // conservatively report whole pages until a reset can re-arm them
+        for (uint64_t h = first; h < end; h++) {
+            hs_set(h, HS_OPEN);
+            snap_drop(h);
+        }
+        return;
+    }
+    for (uint64_t h = first; h < end; h++) {
+        const uint8_t *snap = host_prot(h) != PROT_NONE ? snap_of(h) : NULL;
+        for (uint64_t i = 0; i < nsub; i++)
+            if (!snap || memcmp((const void *)(uintptr_t)((h << hsh) + i * PG), snap + i * PG, PG))
+                wdirty[h * nsub + i] = 1;
+        snap_drop(h);
+    }
 }
 
 // Locks the host pages of [addr, addr + n) a run at a time and applies their protection. 1 on success.
@@ -318,7 +328,7 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
             if (mmap((void *)(uintptr_t)(h << hsh), (size_t)((e - h) << hsh), PROT_NONE,
                      MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
                 ok = 0;
-            for (uint64_t x = h; x < e; x++) hs_clear(x, HS_OPEN), snap_drop(x);
+            for (uint64_t x = h; x < e; x++) hs_clear(x, HS_OPEN | HS_DIRTY), snap_drop(x);
             memset(wdirty + h * nsub, 0, (size_t)((e - h) * nsub));
             h = e;
         }
@@ -361,31 +371,36 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     uint64_t lo = addr & ~(PG - 1), hi = (addr + n + PG - 1) & ~(PG - 1);
     uint64_t h0 = lo >> hsh, h1 = (hi + hpg - 1) >> hsh, got = 0;
     if (!(hstate[h0] & HS_WATCH) || !(hstate[h1 - 1] & HS_WATCH)) return UINT64_MAX;   // memory.c: one reservation
-    int full = 1;
-    for (uint64_t h = h0; h < h1 && full; h++) {
-        int any = (__atomic_load_n(&hstate[h], __ATOMIC_RELAXED) & HS_OPEN) != 0;
-        for (uint64_t i = 0; i < nsub && !any; i++) any = wdirty[h * nsub + i];
-        if (!any) continue;
-        // Under the lock: a reset arms the page again before it is compared, so a write meanwhile faults and opens it
-        // again; a query without reset compares an open page as it is.
-        hs_lock(h);
-        if (reset) settle(h);
-        uint64_t a = h << hsh > lo ? h << hsh : lo, b = (h + 1) << hsh < hi ? (h + 1) << hsh : hi;
-        for (uint64_t x = a; x < b; x += PG) {
-            uint64_t i = x / PG - h * nsub;
-            if (pstate[x / PG] < PS_NONE) {   // decommitted pages are not written ones
-                if (reset) wdirty[h * nsub + i] = 0;
-                continue;
-            }
-            if (!sub_written(h, i)) continue;
-            if (got == max) {
-                full = 0;   // listed by the next query
-                break;
-            }
-            pages[got++] = x;
-            if (reset) wdirty[h * nsub + i] = 0;
+    for (uint64_t h = h0; h < h1 && got < max;) {
+        if (!(__atomic_load_n(&hstate[h], __ATOMIC_RELAXED) & (HS_OPEN | HS_DIRTY))) {
+            h++;
+            continue;
         }
-        hs_unlock(h);
+        hs_lock(h);
+        uint64_t end = h + 1;
+        if (reset && (hstate[h] & HS_OPEN)) {
+            // Streaming uploads open consecutive pages. Re-arm them in a single mprotect where their
+            // permissions match. Bound the run so a concurrent writer waits on only a small batch.
+            while (end < h1 && end - h < 32 && (__atomic_load_n(&hstate[end], __ATOMIC_RELAXED) & HS_OPEN)) {
+                hs_lock(end);
+                if (!(hstate[end] & HS_OPEN)) {
+                    hs_unlock(end);
+                    break;
+                }
+                end++;
+            }
+            settle_run(h, end);
+        }
+        for (; h < end; h++) {
+            uint64_t a = h << hsh > lo ? h << hsh : lo, b = (h + 1) << hsh < hi ? (h + 1) << hsh : hi;
+            for (uint64_t x = a; x < b && got < max; x += PG) {
+                uint64_t i = x / PG - h * nsub;
+                if (pstate[x / PG] >= PS_NONE && sub_written(h, i)) pages[got++] = x;
+                if (reset) wdirty[x / PG] = 0;
+            }
+            if (reset && !memchr(wdirty + h * nsub, 1, nsub)) hs_clear(h, HS_DIRTY);
+            hs_unlock(h);
+        }
     }
     return got;
 }

@@ -362,6 +362,20 @@ static int test_import(pool_t *pool) {
     GCHECK(!memcmp(s, m + 0x30000, 0x4000), "GPU read of CPU-written heap differs");
     vmaDestroyBuffer(c->vma, sb, sa);
 
+    if (vk_need_on) {
+        // Snapshot one page, then start using its neighbour in the same epoch. Its first write
+        // must be consumed immediately. A later write must still be visible in the next epoch.
+        uint64_t page = a + 0x35000;
+        uint32_t epoch = vk_texture_epoch() + 1, gen;
+        m[0x35000] ^= 1;
+        GCHECK(vk_mem_changed_snap(a + 0x34000, 0x1000, 0, epoch, &gen) == 1, "first page of a watched region");
+        GCHECK(vk_mem_changed_snap(page, 0x1000, gen, epoch, &gen) == 1, "new page in an already sampled region");
+        GCHECK(vk_mem_changed_snap(page, 0x1000, gen, epoch + 1, &gen) == 0, "first use counted the same write twice");
+        m[0x35000] ^= 2;
+        GCHECK(vk_mem_changed_snap(page, 0x1000, gen, epoch + 2, &gen) == 1, "later write to the newly watched page");
+        g_gpu_checks += 4;
+    }
+
     // generations: written after `since` -> 1, then 0, explicit host write -> 1
     uint32_t g0, g1, g2, g3;
     vk_mem_changed(a, pool->size, 0, &g0);

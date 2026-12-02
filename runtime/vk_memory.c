@@ -734,10 +734,6 @@ static void stamp_page(uint64_t a, uint32_t g) {
     reg_last[a >> REG_SHIFT] = ww_ep;
 }
 
-static void stamp_range(uint64_t lo, uint64_t hi, uint32_t g) {
-    for (uint64_t a = lo; a < hi; a += 1ull << GEN_PAGE_SHIFT) stamp_page(a, g);
-}
-
 static uint32_t *gpu_slot(uint64_t page_addr, int create) {
     uint64_t ci = page_addr >> GEN_CHUNK_SHIFT;
     if (ci >= GEN_CHUNKS) return NULL;
@@ -749,16 +745,24 @@ static uint32_t *gpu_slot(uint64_t page_addr, int create) {
     return &gpu_chunk[ci][(page_addr >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)];
 }
 
-// gen_lock held exclusively; GPU writes never drive the region maxima the mirror sync and the freeze pass read.
-static void stamp_gpu_page(uint64_t a, uint32_t g) {
-    uint32_t *s = gpu_slot(a, 1);
-    if (!s) return;
-    *s = g;
-    gpu_reg_max[a >> REG_SHIFT] = g;
-}
-
-static void stamp_gpu_range(uint64_t lo, uint64_t hi, uint32_t g) {
-    for (uint64_t a = lo; a < hi; a += 1ull << GEN_PAGE_SHIFT) stamp_gpu_page(a, g);
+// Page-aligned contiguous writes share a generation. Each 2 MiB region fits in a single
+// generation chunk, so fill consecutive page entries and publish the region maximum once.
+static void stamp_range(uint64_t lo, uint64_t hi, uint32_t g, int gpu) {
+    if (hi > RT_ADDRESS_LIMIT) hi = RT_ADDRESS_LIMIT;
+    for (uint64_t a = lo; a < hi;) {
+        uint64_t region = a >> REG_SHIFT;
+        uint64_t end = (region + 1) << REG_SHIFT;
+        if (end > hi) end = hi;
+        uint32_t *pages = gpu ? gpu_slot(a, 1) : gen_slot(a, 1);
+        size_t count = (size_t)((end - a) >> GEN_PAGE_SHIFT);
+        for (size_t i = 0; i < count; i++) pages[i] = g;
+        if (gpu) gpu_reg_max[region] = g;
+        else {
+            reg_max[region] = g;
+            reg_last[region] = ww_ep;
+        }
+        a = end;
+    }
 }
 
 // ---------------------------------------------------------------- needed pages (AC_WATCH_USED)
@@ -804,23 +808,44 @@ static int need_all(uint64_t lo, uint64_t hi) {
     return 1;
 }
 
+#define SNAP_SHIFT REG_SHIFT
+#define SNAP_REGIONS (RT_ADDRESS_LIMIT >> SNAP_SHIFT)
+static uint32_t snap_at[SNAP_REGIONS];      // epoch of the region's last snapshot; 0 if absent or invalidated
+
 // gen_lock held exclusively: the pages of [lo, hi) (page aligned) become needed; the new ones are stamped as written.
 static void need_mark(uint64_t lo, uint64_t hi) {
     uint32_t g = 0;
     if (hi > RT_ADDRESS_LIMIT) hi = RT_ADDRESS_LIMIT;
-    for (uint64_t a = lo; a < hi; a += 1ull << GEN_PAGE_SHIFT) {
-        if (need_has(a)) continue;
+    for (uint64_t a = lo; a < hi;) {
+        uint64_t p = (a >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1);
+        unsigned bit = p & 63;
+        uint64_t count = (hi - a) >> GEN_PAGE_SHIFT;
+        if (count > 64 - bit) count = 64 - bit;
+        uint64_t end = a + (count << GEN_PAGE_SHIFT);
+        uint64_t mask = (~0ull >> (64 - count)) << bit;
         uint64_t *c = need_chunk[a >> GEN_CHUNK_SHIFT];
         if (!c) {
             c = calloc(GEN_PER_CHUNK / 64, sizeof *c);
             if (!c) rt_fatal("vk: out of memory for the needed pages");
             __atomic_store_n(&need_chunk[a >> GEN_CHUNK_SHIFT], c, __ATOMIC_RELEASE);
         }
-        uint64_t p = (a >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1);
-        __atomic_or_fetch(&c[p >> 6], 1ull << (p & 63), __ATOMIC_RELAXED);
-        reg_need[a >> REG_SHIFT]++, need_count++;
-        if (!g) g = ++gen_now;
-        stamp_page(a, g);
+        uint64_t added = mask & ~__atomic_load_n(&c[p >> 6], __ATOMIC_RELAXED);
+        if (added) {
+            if (!g) g = ++gen_now;
+            if (added == mask) stamp_range(a, end, g, 0);
+            else {
+                uint64_t word_start = a - ((uint64_t)bit << GEN_PAGE_SHIFT);
+                for (uint64_t bits = added; bits; bits &= bits - 1)
+                    stamp_page(word_start + ((uint64_t)__builtin_ctzll(bits) << GEN_PAGE_SHIFT), g);
+            }
+            unsigned n = (unsigned)__builtin_popcountll(added);
+            reg_need[a >> REG_SHIFT] += n;
+            need_count += n;
+            // The previous snapshot skipped these pages. Consume their pending writes at first sync.
+            snap_at[a >> SNAP_SHIFT] = 0;
+            __atomic_or_fetch(&c[p >> 6], added, __ATOMIC_RELAXED);
+        }
+        a = end;
     }
 }
 
@@ -890,7 +915,7 @@ void vk_guest_written(uint64_t addr, uint64_t size) {
     if (!size || nvn_gpu_only(addr)) return;
     uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
     plat_mutex_lock(&gen_lock);
-    stamp_range(lo, hi, ++gen_now);
+    stamp_range(lo, hi, ++gen_now, 0);
     plat_mutex_unlock(&gen_lock);
 }
 
@@ -934,14 +959,11 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) 
     return tracked ? changed : -1;
 }
 
-// Write-watch snapshots per submission: the guest address space in 2 MiB regions, each queried at most once per epoch
-// (a guest submission), at the first check that covers it. A query costs about 1.3 us plus 0.55 us per MiB, so one per
+// Write-watch snapshots per submission: the guest address space in 2 MiB regions, each queried on first use in an epoch
+// (a guest submission) and again if the set of watched pages expands. A query costs about 1.3 us plus 0.55 us per MiB, so one per
 // region instead of one per texture. The snapshot only adds observations to the generation table: a page written
 // before it carries a generation newer than any check before it, and a page written after it keeps its OS bit until
 // the next query over it (at the latest the next epoch's snapshot).
-#define SNAP_SHIFT 21
-#define SNAP_REGIONS (RT_ADDRESS_LIMIT >> SNAP_SHIFT)
-static uint32_t snap_at[SNAP_REGIONS];      // epoch of the region's last snapshot; 0 never
 static uint8_t snap_untracked[SNAP_REGIONS];
 static uint64_t n_snap_checks, n_snap_calls, n_snap_untracked;
 
@@ -1180,8 +1202,8 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i) {
 
 // AC_SHADOW_SNAP (default 1; ab alternates with the AC_AB blocks): a pool's sync takes its written pages from the
 // per-submission write-watch snapshots (snap_regions, shared with the texture checks and the VRAM mirror): each 2 MiB
-// region is queried at most once per guest submission (vk_texture_new_submit), however many pools share it and however
-// many parts of the submission sync them, and a shadow region left unwritten for AC_FREEZE_IDLE submissions becomes a
+// region shares its snapshot across pools and command-buffer parts until the next guest submission
+// (vk_texture_new_submit) or until it acquires new watched pages, and a shadow region left unwritten for AC_FREEZE_IDLE submissions becomes a
 // freeze candidate, so later queries skip it. The GPU then reads a pool as of the first part that syncs it, nearer the
 // submit call, the moment the game means (vk_usnap.c); a guest write after that snapshot keeps its OS bit and is copied
 // at the next submission's. 0 queries each pool at every sync, as before. After TotK Recomp's vk_memory.c
@@ -1336,7 +1358,7 @@ static void gpu_written(uint64_t addr, uint64_t size, int hold) {
     if (size && !nvn_gpu_only(addr)) {   // the GPU domain: textures overlapping it re-upload, the mirror does not
         uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
         plat_mutex_lock(&gen_lock);
-        stamp_gpu_range(lo, hi, ++gen_now);
+        stamp_range(lo, hi, ++gen_now, 1);
         plat_mutex_unlock(&gen_lock);
     }
 }
