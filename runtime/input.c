@@ -7,6 +7,7 @@
 // thread of its own (input_motion_start). Every SDL call on the gamepad is made under `lock`. In co-op (input_players)
 // a second gamepad is opened and each player reads its own sources (player_pad).
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -69,8 +70,9 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
 // applied once. In a script with timed lines (a recording) the untimed ones belong before the world clock: they stop
 // when it starts, as the load ends at another tick in each run. "P2" before the button gives the line to co-op's
 // player 2 ("@40000 P2 A 200"); the others are player 1's, which is also the solo controller.
-// at, hold: ticks, or microseconds of the world clock when timed.
-typedef struct { uint64_t at, hold; int bit, stick, timed, player; int32_t x, y; int logged; char text[48]; } ScriptEv;
+// "+<ms>" uses the gameplay clock of a shader survey and never applies during a cutscene.
+enum { SCRIPT_TICKS, SCRIPT_WORLD, SCRIPT_SURVEY };
+typedef struct { uint64_t at, hold; int bit, stick, clock, player; int32_t x, y; int logged; char text[48]; } ScriptEv;
 static const struct { const char *name; int bit; } script_buttons[] = {
     {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L}, {"R", B_R},
     {"ZL", B_ZL}, {"ZR", B_ZR}, {"PLUS", B_PLUS}, {"MINUS", B_MINUS}, {"LEFT", B_LEFT}, {"UP", B_UP}, {"RIGHT", B_RIGHT}, {"DOWN", B_DOWN},
@@ -80,12 +82,57 @@ static int script_n, script_state;   // 0 not loaded, 1 loaded
 static int script_mixed;             // the script has timed lines: its untimed ones end where the world clock starts
 static int script_p2;                // the script has lines for player 2: player 2 is connected in co-op
 
+// AC_SHADER_SURVEY=<arm ms>:<gameplay start ms>:<gameplay duration ms>. The arm time follows the last menu
+// confirmation; the later start gives the chapter time to load. Cutscenes suspend the gameplay clock. Negative
+// values encode time in the current cutscene; INT64_MIN means the survey is supplying no input.
+static _Atomic int64_t survey_clock = INT64_MIN;
+
+int input_survey_present(int64_t world_us) {
+    static int initialized;
+    static int64_t arm_us, start_us, target_us, play_us, last_us, scene_us = -1;
+    static int playing;
+    if (!initialized) {
+        initialized = 1;
+        const char *value = cfg_get("AC_SHADER_SURVEY");
+        if (value) {
+            unsigned arm, start, duration;
+            char tail;
+            if (sscanf(value, "%u:%u:%u%c", &arm, &start, &duration, &tail) != 3 || start < arm || !duration)
+                rt_fatal("input: AC_SHADER_SURVEY needs arm:start:duration in milliseconds");
+            arm_us = (int64_t)arm * 1000;
+            start_us = (int64_t)start * 1000;
+            target_us = (int64_t)duration * 1000;
+            rt_log("shader survey: armed at %.2f s; gameplay from %.2f s", arm / 1000.0, start / 1000.0);
+        }
+    }
+    if (!target_us || world_us < arm_us) return 0;
+    int scene = frame_step_scene_active();
+    int playable = !scene && world_us >= start_us;
+    if (playable && playing) play_us += world_us - last_us;
+    if (scene && scene_us < 0) {
+        scene_us = world_us;
+        rt_log("shader survey: skipping cutscene at %.2f s", world_us / 1e6);
+    } else if (!scene && scene_us >= 0) {
+        scene_us = -1;
+        rt_log("shader survey: cutscene ended at %.2f s", world_us / 1e6);
+    }
+    if (playable && !playing && !play_us) rt_log("shader survey: movement starts at %.2f s", world_us / 1e6);
+    last_us = world_us;
+    playing = playable;
+    atomic_store_explicit(&survey_clock, scene ? scene_us - world_us - 1 : playable ? play_us : INT64_MIN,
+                          memory_order_relaxed);
+    if (play_us < target_us) return 0;
+    rt_log("shader survey: completed %.3f s of gameplay at world %.2f s", play_us / 1e6, world_us / 1e6);
+    return 1;
+}
+
 static void script_load(void) {
     script_state = 1;
     const char *path = cfg_get("AC_INPUT_SCRIPT");
     if (!path || !*path) return;
     FILE *f = fopen(path, "r");
     if (!f) { rt_log("input: cannot open AC_INPUT_SCRIPT %s", path); return; }
+    int survey_enabled = cfg_get("AC_SHADER_SURVEY") != NULL;
     char line[256];
     int cap = 0, ln = 0;
     while (fgets(line, sizeof line, f)) {
@@ -94,17 +141,20 @@ static void script_load(void) {
         if (h) *h = 0;
         char name[32];
         double at;
-        int off = 0, timed = line[0] == '@';
-        if (sscanf(line + timed, "%lf %31s%n", &at, name, &off) < 2 || at < 0) continue;
-        off += timed;
+        int off = 0, clock = SCRIPT_TICKS;
+        if (line[0] == '@') clock = SCRIPT_WORLD;
+        else if (survey_enabled && line[0] == '+') clock = SCRIPT_SURVEY;
+        int prefix = clock != SCRIPT_TICKS;
+        if (sscanf(line + prefix, "%lf %31s%n", &at, name, &off) < 2 || at < 0) continue;
+        off += prefix;
         int player = 0, more = 0;
         if (!strcmp(name, "P1") || !strcmp(name, "P2")) {
             player = name[1] - '1';
             if (sscanf(line + off, "%31s%n", name, &more) < 1) continue;
             off += more;
         }
-        double unit = timed ? 1000.0 : 1.0;   // ms to us, or presents
-        ScriptEv e = {.at = (uint64_t)(at * unit + 0.5), .hold = timed ? 66667 : 4, .bit = -1, .timed = timed,
+        double unit = prefix ? 1000.0 : 1.0;   // ms to us, or presents
+        ScriptEv e = {.at = (uint64_t)(at * unit + 0.5), .hold = prefix ? 66667 : 4, .bit = -1, .clock = clock,
                       .player = player};
         long a, b;
         double c;
@@ -128,7 +178,7 @@ static void script_load(void) {
         }
         if (player) snprintf(e.text + strlen(e.text), sizeof e.text - strlen(e.text), " (player 2)");
         script_ev[script_n++] = e;
-        script_mixed |= timed;
+        script_mixed |= prefix;
         script_p2 |= player;
     }
     fclose(f);
@@ -141,15 +191,22 @@ static void script_apply(int player, uint64_t *b, int32_t sl[2], int32_t sr[2]) 
     if (!script_n) return;
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), tick = frame_step_ticks();
     int64_t w = frame_step_world_us();
+    int64_t survey = atomic_load_explicit(&survey_clock, memory_order_relaxed);
+    if (player == 0 && survey < 0 && survey != INT64_MIN && (-survey - 1) % 600000 < 150000)
+        *b |= 1ull << B_PLUS;
     for (int i = 0; i < script_n; i++) {
         ScriptEv *e = &script_ev[i];
         if (e->player != player) continue;
-        if (e->timed ? w < 0 : script_mixed && w >= 0) continue;
-        uint64_t now = e->timed ? (uint64_t)w : tick;
-        if (now < e->at || (now >= e->at + e->hold && (e->logged || !e->timed))) continue;
+        if (e->clock == SCRIPT_TICKS && script_mixed && w >= 0) continue;
+        int64_t now = e->clock == SCRIPT_SURVEY ? survey : e->clock == SCRIPT_WORLD ? w : (int64_t)tick;
+        if (now < 0 || (uint64_t)now < e->at ||
+            ((uint64_t)now >= e->at + e->hold && (e->logged || e->clock == SCRIPT_TICKS))) continue;
         if (!e->logged) {
             e->logged = 1;
-            if (e->timed) rt_log("input: script frame %llu at %.1f ms: %s", (unsigned long long)fr, w / 1000.0, e->text);
+            if (e->clock == SCRIPT_SURVEY)
+                rt_log("input: survey frame %llu at %.1f ms: %s", (unsigned long long)fr, now / 1000.0, e->text);
+            else if (e->clock == SCRIPT_WORLD)
+                rt_log("input: script frame %llu at %.1f ms: %s", (unsigned long long)fr, w / 1000.0, e->text);
             else rt_log("input: script frame %llu tick %llu: %s", (unsigned long long)fr, (unsigned long long)tick, e->text);
         }
         if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }

@@ -182,9 +182,12 @@ def main():
     ap.add_argument('--shot', type=Path, help='PNG of the last frame; turns async pipeline builds off (boot.c)')
     ap.add_argument('--log', type=Path, help='default: <exe dir>/logs/<tag>.log')
     ap.add_argument('--env', action='append', default=[], metavar='KEY=VALUE', help='extra environment, repeatable')
+    ap.add_argument('--wall-timeout', type=float, metavar='SECONDS', help='stop a stuck game after this much wall time')
     ap.add_argument('--quiet', action='store_true', help='wait until no other astralchain.exe or ninja.exe runs (benchmarks)')
     ap.add_argument('--show', action='store_true', help='open the window on top; by default it opens behind other windows')
     a = ap.parse_args()
+    if a.wall_timeout is not None and not 0 < a.wall_timeout < float('inf'):
+        ap.error('--wall-timeout must be a finite positive number')
 
     exe_dir = a.exe_dir.resolve()
     log = (a.log or exe_dir / 'logs' / f'{a.tag}.log').resolve()
@@ -219,7 +222,18 @@ def main():
                 proc = subprocess.Popen(args, cwd=exe_dir, env=env, stdout=f, stderr=subprocess.STDOUT)
                 if not a.show and os.name == 'nt':   # elsewhere AC_BACKGROUND_WINDOW alone
                     threading.Thread(target=keep_in_background, args=(proc,), daemon=True).start()
-                rc = proc.wait()
+                try:
+                    rc = proc.wait(timeout=a.wall_timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    f.write(f'run_game: game exceeded the {a.wall_timeout:g}s wall timeout\n')
+                    rc = 124
+                except KeyboardInterrupt:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    raise
                 f.write(f'run_game: rc={rc} wall={time.time() - start:.0f}s; others running after: '
                         f'{EXE} {count(EXE)}, {NINJA} {count(NINJA)}\n')
         finally:

@@ -49,7 +49,7 @@ static _Atomic uint32_t g_fps_ticks;      // whole ticks of this game frame
 static _Atomic uint32_t g_fps_step_bits;  // the game's step this frame (30 fps units, a float)
 static double g_fps_rem;                  // what the whole ticks left of the steps (game thread only)
 static double g_fps_debt_ms;              // frame time not yet handed out as whole present periods (game thread only)
-static volatile int in_cutscene;          // the game's fixed-step flag at the last timer call
+static _Atomic int in_cutscene;           // the game's fixed-step flag at the last timer call
 
 static int fps60_on = -1, fps_hz;
 static unsigned fps_seen;
@@ -1294,6 +1294,10 @@ double frame_step_limit_hz(void) { return fps_hz; }
 // The community cutscene fix also writes the game's frame-rate selector: 2 (30 fps) in a held cutscene and 1 (60 fps)
 // otherwise at +0xF14 of the object the pointer chain below reaches, each frame, as the cheat engine's code does.
 int frame_step_cutscene(void) { return fps60_on && in_cutscene && !cut60_now; }
+
+int frame_step_scene_active(void) {
+    return atomic_load_explicit(&in_cutscene, memory_order_relaxed) || rt_movie_showing();
+}
 
 static void cutscene_rate(void) {
     if (!fps60_on) return;

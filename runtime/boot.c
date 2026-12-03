@@ -14,6 +14,7 @@
 #include "cheats.h"
 #include "fs.h"
 #include "gfx.h"
+#include "input.h"
 #include "mods.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
@@ -257,7 +258,7 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
         const char *ps = cfg_get("AC_PRESENT_SHOT");
         if (ps && *ps) vk_present_shot(ps);
     }
-    if (w < 0 || (double)w < cfg->seconds * 1e6) return;
+    if (w < 0 || (!input_survey_present(w) && (double)w < cfg->seconds * 1e6)) return;
     if (cfg->shot) save_shot(t, cfg->shot);
     GfxStats g = gfx_stats();
     rt_logf("boot: frames %llu presented (nvn calls %llu, distinct %llu, unimplemented %llu, validation errors %llu, "
