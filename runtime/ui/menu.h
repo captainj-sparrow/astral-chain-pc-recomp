@@ -49,6 +49,8 @@ typedef struct {
                                           // 3 area average (a picture larger than the window)
     int fg_more;                          // this present is a further picture of a game frame already shown (frame
                                           // generation, vk_present_fg): a picture more, not a frame of the game's
+    int boot;                             // the boot screen (gfx_boot_screen): no game runs yet; only the shader
+                                          // preparation's progress is drawn, and nothing of the game's is touched
 } MenuTarget;
 // Lays out this frame's overlay; 1 when there is something to draw. frame: the presented frame (0 unknown). *shot: a
 // path when the test hook wants this frame's swapchain image saved, else NULL. The first open starts ImGui's Vulkan

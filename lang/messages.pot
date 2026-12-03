@@ -214,6 +214,38 @@ msgctxt "UI_PERF_LINE_FPS_FG"
 msgid "%.0f fps (%.0f x%d FG)"
 msgstr ""
 
+msgctxt "UI_MENU_SHADER_INDICATOR"
+msgid "Shader indicator"
+msgstr ""
+
+msgctxt "UI_MENU_SHADER_INDICATOR_DESC"
+msgid "A line in the bottom left corner while shaders are compiled or prepared in the background. The picture can stutter meanwhile, mostly in the first minutes after an update of the game or of the graphics driver."
+msgstr ""
+
+msgctxt "UI_SHADERS_PREPARING"
+msgid "Preparing shaders: %d of %d"
+msgstr ""
+
+msgctxt "UI_SHADERS_COMPILING"
+msgid "Compiling shaders: %d"
+msgstr ""
+
+msgctxt "UI_SHADERS_BOOT_TITLE"
+msgid "Preparing shaders"
+msgstr ""
+
+msgctxt "UI_SHADERS_BOOT_NOTE"
+msgid "This takes longer at the first start after an update of the game or of the graphics driver. The next starts are short."
+msgstr ""
+
+msgctxt "UI_SHADERS_BOOT_SHADERS"
+msgid "Shaders: %d of %d"
+msgstr ""
+
+msgctxt "UI_SHADERS_BOOT_PIPELINES"
+msgid "Pipelines: %d of %d"
+msgstr ""
+
 msgctxt "UI_MENU_GRAPHICS"
 msgid "Picture"
 msgstr ""
@@ -580,6 +612,26 @@ msgstr ""
 
 msgctxt "UI_MENU_FPS_60"
 msgid "60 FPS"
+msgstr ""
+
+msgctxt "UI_MENU_FPS_UNLOCK"
+msgid "Above 60 FPS (experimental, WIP)"
+msgstr ""
+
+msgctxt "UI_MENU_FPS_UNLOCK_DESC"
+msgid "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be skipped). Read live."
+msgstr ""
+
+msgctxt "UI_MENU_FPS_UNLOCK_UNCAPPED"
+msgid "Uncapped"
+msgstr ""
+
+msgctxt "UI_MENU_FPS_UNLOCK_WIP"
+msgid "experimental, WIP"
+msgstr ""
+
+msgctxt "UI_MENU_FPS_UNLOCK_NEEDS_60"
+msgid "Needs 60 FPS"
 msgstr ""
 
 msgctxt "UI_MENU_REALTIME"

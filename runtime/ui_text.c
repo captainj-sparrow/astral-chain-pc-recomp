@@ -77,6 +77,17 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     // printf format of the overlay line in FPS mode: the frame rate
     [UI_PERF_LINE_FPS] = "%.0f fps",
     [UI_PERF_LINE_FPS_FG] = "%.0f fps (%.0f x%d FG)",
+    [UI_MENU_SHADER_INDICATOR] = "Shader indicator",
+    [UI_MENU_SHADER_INDICATOR_DESC] = "A line in the bottom left corner while shaders are compiled or prepared in the "
+                                      "background. The picture can stutter meanwhile, mostly in the first minutes "
+                                      "after an update of the game or of the graphics driver.",
+    [UI_SHADERS_PREPARING] = "Preparing shaders: %d of %d",
+    [UI_SHADERS_COMPILING] = "Compiling shaders: %d",
+    [UI_SHADERS_BOOT_TITLE] = "Preparing shaders",
+    [UI_SHADERS_BOOT_NOTE] = "This takes longer at the first start after an update of the game or of the graphics "
+                             "driver. The next starts are short.",
+    [UI_SHADERS_BOOT_SHADERS] = "Shaders: %d of %d",
+    [UI_SHADERS_BOOT_PIPELINES] = "Pipelines: %d of %d",
     [UI_MENU_GRAPHICS] = "Picture",
     [UI_MENU_OUTPUT_RES] = "Game resolution",
     [UI_MENU_OUTPUT_RES_DESC] = "The size the game draws its picture and interface in. 1280 x 720 is the lightest, for "
@@ -206,6 +217,13 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_LIMIT] = "Frame rate",
     [UI_MENU_FPS_LIMIT_DESC] = "60 FPS runs the game's 60 fps patch; 30 FPS switches it off. Read live.",
     [UI_MENU_FPS_30] = "30 FPS", [UI_MENU_FPS_60] = "60 FPS",
+    [UI_MENU_FPS_UNLOCK] = "Above 60 FPS (experimental, WIP)",
+    [UI_MENU_FPS_UNLOCK_DESC] = "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; "
+                                "cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, "
+                                "game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be "
+                                "skipped). Read live.",
+    [UI_MENU_FPS_UNLOCK_UNCAPPED] = "Uncapped", [UI_MENU_FPS_UNLOCK_WIP] = "experimental, WIP",
+    [UI_MENU_FPS_UNLOCK_NEEDS_60] = "Needs 60 FPS",
     [UI_MENU_REALTIME] = "Game speed follows the clock",
     [UI_MENU_REALTIME_DESC] = "Steps the game by real time, so a slow frame does not slow the game down.",
     [UI_MENU_CLOTH_REALTIME] = "Cloth on the clock",

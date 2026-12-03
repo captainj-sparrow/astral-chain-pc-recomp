@@ -43,6 +43,7 @@
 #include "gfx.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "shader_progress.h"
 
 #define CONTROL_SIZE 0x880
 #define CODE_SKIP 0x30                                     // graphics code starts after the first 0x30 bytes of the program
@@ -53,7 +54,9 @@
                                                            // translator changes are covered by its identity
 #define IN_VERSION 2                                       // in every input id and .in file: bump when the answers layout
                                                            // or the program hash changes (drops every stored input)
-                                                           // (2: alpha test function and reference)
+                                                           // (2: alpha test function and reference);
+                                                           // vk_dlaa.c knows SMAA's shaders by input id:
+                                                           // measure SMAA_EDGES / SMAA_WEIGHTS again then
 #define USE_MAGIC 0x4d554b54u                              // "TKUM", .use files
 #define USE_VERSION 1
 #define IN_MAGIC 0x49534b54u                               // "TKSI", .in files
@@ -1411,6 +1414,7 @@ static struct {
 } X = {PLAT_MUTEX_INIT, PLAT_COND_INIT, PLAT_COND_INIT};
 
 static volatile int64_t n_async;
+static volatile int32_t x_pending;   // jobs queued or running (gfx_shader_async_pending)
 
 // Caller holds X.lock.
 static XWait **wait_slot(const uint8_t key[32]) {
@@ -1435,6 +1439,7 @@ static void xlate_worker(void *arg) {
         plat_mutex_unlock(&X.lock);
         plat_cond_broadcast(&X.done);
         if (s) plat_inc64(&n_async);
+        plat_dec32(&x_pending);
         free(j->control), free(j->code), free(j);
     }
     return;
@@ -1487,6 +1492,7 @@ static const GfxShader *get_async_one(Req r, int stage, const uint8_t *control, 
         if (X.tail) X.tail->next = j;
         else X.head = j;
         X.tail = j;
+        plat_inc32(&x_pending);
         plat_cond_signal(&X.work);
     }
     plat_mutex_unlock(&X.lock);
@@ -1523,6 +1529,7 @@ const GfxShader *gfx_shader_await(int stage, const uint8_t *control, const uint8
 }
 
 uint64_t gfx_shader_async_done(void) { return (uint64_t)n_async; }
+uint32_t gfx_shader_async_pending(void) { return (uint32_t)__atomic_load_n(&x_pending, __ATOMIC_RELAXED); }
 
 void gfx_shader_counts(uint64_t *keys, uint64_t *translated) { *keys = (uint64_t)n_keys, *translated = (uint64_t)n_xlated; }
 
@@ -1596,6 +1603,7 @@ static void warm_worker(void *arg) {
             else gfx_shader_load_input(iid, 1);
         }
         plat_inc64(&w->done);
+        sp_step(SP_BOOT_SHADERS);
     }
 }
 
@@ -1656,6 +1664,7 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
     threads = threads < 1 ? 1 : threads > 64 ? 64 : threads;
     if ((size_t)threads > total) threads = (int)(total ? total : 1);
     svc_set_limit(procs);
+    sp_begin(SP_BOOT_SHADERS, total);
     PlatThread *t[64];
     int k = 0;
     for (int i = 0; i < threads; i++)
@@ -1666,6 +1675,7 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
             rt_log("gfx_shader: prewarm: %lld of %zu shaders, %llu translated, %.0f ms", (long long)w.done, total,
                    (unsigned long long)((uint64_t)n_xlated - xl0), (double)plat_now_ms() - t0);
     svc_set_limit(svc_runtime_limit());
+    sp_end(SP_BOOT_SHADERS);
     rt_log("gfx_shader: prewarm: %zu shaders named by pipeline keys (%ld not available), %zu other stored inputs (%ld "
            "cached); %llu translated, %llu failed, with up to %d translators and %d threads, in %.0f ms", w.n_named,
            (long)w.missing, w.n_other, (long)w.other_cached, (unsigned long long)((uint64_t)n_xlated - xl0),

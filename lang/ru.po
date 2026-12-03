@@ -209,6 +209,38 @@ msgctxt "UI_PERF_LINE_FPS_FG"
 msgid "%.0f fps (%.0f x%d FG)"
 msgstr "%.0f к/с (%.0f x%d FG)"
 
+msgctxt "UI_MENU_SHADER_INDICATOR"
+msgid "Shader indicator"
+msgstr "Индикатор шейдеров"
+
+msgctxt "UI_MENU_SHADER_INDICATOR_DESC"
+msgid "A line in the bottom left corner while shaders are compiled or prepared in the background. The picture can stutter meanwhile, mostly in the first minutes after an update of the game or of the graphics driver."
+msgstr "Строка в левом нижнем углу, пока шейдеры компилируются или подготавливаются в фоне. В это время изображение может подтормаживать, в основном в первые минуты после обновления игры или графического драйвера."
+
+msgctxt "UI_SHADERS_PREPARING"
+msgid "Preparing shaders: %d of %d"
+msgstr "Подготовка шейдеров: %d из %d"
+
+msgctxt "UI_SHADERS_COMPILING"
+msgid "Compiling shaders: %d"
+msgstr "Компиляция шейдеров: %d"
+
+msgctxt "UI_SHADERS_BOOT_TITLE"
+msgid "Preparing shaders"
+msgstr "Подготовка шейдеров"
+
+msgctxt "UI_SHADERS_BOOT_NOTE"
+msgid "This takes longer at the first start after an update of the game or of the graphics driver. The next starts are short."
+msgstr "Первый запуск после обновления игры или графического драйвера занимает больше времени. Следующие запуски будут быстрыми."
+
+msgctxt "UI_SHADERS_BOOT_SHADERS"
+msgid "Shaders: %d of %d"
+msgstr "Шейдеры: %d из %d"
+
+msgctxt "UI_SHADERS_BOOT_PIPELINES"
+msgid "Pipelines: %d of %d"
+msgstr "Конвейеры: %d из %d"
+
 msgctxt "UI_MENU_GRAPHICS"
 msgid "Picture"
 msgstr "Изображение"
@@ -576,6 +608,26 @@ msgstr "30 FPS"
 msgctxt "UI_MENU_FPS_60"
 msgid "60 FPS"
 msgstr "60 FPS"
+
+msgctxt "UI_MENU_FPS_UNLOCK"
+msgid "Above 60 FPS (experimental, WIP)"
+msgstr "Выше 60 FPS (экспериментально, в разработке)"
+
+msgctxt "UI_MENU_FPS_UNLOCK_DESC"
+msgid "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be skipped). Read live."
+msgstr "Экспериментально, в разработке. Позволяет игровому процессу идти выше 60 FPS, до выбранной частоты; заставки остаются на 60. Выше 60 FPS многие тайминги ещё неверны: анимации интерфейса, игровая логика, паттерны боссов, поведение NPC и окна ввода (вступительный ролик нельзя пропустить). Применяется сразу."
+
+msgctxt "UI_MENU_FPS_UNLOCK_UNCAPPED"
+msgid "Uncapped"
+msgstr "Без ограничения"
+
+msgctxt "UI_MENU_FPS_UNLOCK_WIP"
+msgid "experimental, WIP"
+msgstr "экспериментально, в разработке"
+
+msgctxt "UI_MENU_FPS_UNLOCK_NEEDS_60"
+msgid "Needs 60 FPS"
+msgstr "Нужно 60 FPS"
 
 msgctxt "UI_MENU_REALTIME"
 msgid "Game speed follows the clock"

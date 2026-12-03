@@ -36,6 +36,12 @@ typedef enum {
     UI_MENU_PERF_OVERLAY, UI_MENU_PERF_OVERLAY_DESC, UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL,
     UI_PERF_LINE_FPS,
     UI_PERF_LINE_FPS_FG,   // with frame generation: the pictures shown per second, the game's frames, the multiplier
+    // shader preparation (ui/menu.cpp): the corner indicator's row and lines, and the boot screen's panel
+    UI_MENU_SHADER_INDICATOR, UI_MENU_SHADER_INDICATOR_DESC,
+    UI_SHADERS_PREPARING,       // in play, the background preparation: done, total
+    UI_SHADERS_COMPILING,       // in play, what draws wait for: the count
+    UI_SHADERS_BOOT_TITLE, UI_SHADERS_BOOT_NOTE,
+    UI_SHADERS_BOOT_SHADERS, UI_SHADERS_BOOT_PIPELINES,   // the boot screen's two steps: done, total
     UI_MENU_GRAPHICS,         // group heading over the resolution rows
     UI_MENU_OUTPUT_RES, UI_MENU_OUTPUT_RES_DESC,   // output_res (resolution.c res_pick): the size the game renders
     UI_MENU_UPSCALER, UI_MENU_UPSCALER_DESC, UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR,
@@ -77,6 +83,7 @@ typedef enum {
 
     // Game
     UI_MENU_FPS_LIMIT, UI_MENU_FPS_LIMIT_DESC, UI_MENU_FPS_30, UI_MENU_FPS_60,
+    UI_MENU_FPS_UNLOCK, UI_MENU_FPS_UNLOCK_DESC, UI_MENU_FPS_UNLOCK_UNCAPPED, UI_MENU_FPS_UNLOCK_WIP, UI_MENU_FPS_UNLOCK_NEEDS_60,
     UI_MENU_REALTIME, UI_MENU_REALTIME_DESC,
     UI_MENU_CLOTH_REALTIME, UI_MENU_CLOTH_REALTIME_DESC,
     UI_MENU_HIGHFPS_FIX, UI_MENU_HIGHFPS_FIX_DESC,

@@ -46,6 +46,7 @@ extern "C" {
 #include "mods.h"
 #include "perfmon.h"
 #include "platform/platform.h"
+#include "shader_progress.h"
 #include "ui/menu.h"
 #include "ui_text.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
@@ -68,6 +69,8 @@ extern "C" const char *vk_dlaa_upscaler_name(void);     // vk_dlaa.h: the upscal
 extern "C" const char *vk_dlaa_running(void);           // vk_dlaa.h: the upscaler's name while it runs, NULL when off
 extern "C" int vk_fsr4_offered(void);                   // vk_fsr4.h: an AMD RDNA 2 or newer GPU, the library there
 extern "C" const char *vk_fsr4_missing(void);           // vk_fsr4.h: the file FSR 4 needs that is not there, or NULL
+extern "C" uint32_t gfx_shader_async_pending(void);     // gfx.h: shader translations a draw asked for, in flight
+extern "C" uint32_t vk_pipeline_inflight(void);         // vk.h: pipeline builds queued or running
 extern "C" int vk_lowlat_backend(void);                 // vk.h: 0 off, 1 Reflex, 2 Anti-Lag 2, 3 built-in
 extern "C" const char *vk_dlssg_running(void);          // vk_dlssg.h: "2x".."6x" while generated frames show, or NULL
 extern "C" int vk_dlssg_choice_state(void);             // vk_dlssg.h: 0 runs, 1 restart, 2 not here, 3 no upscaler
@@ -760,6 +763,24 @@ static void row_fps_limit() {
     opt_choice_list("AC_FPS", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_FPS_LIMIT_DESC, cur);
 }
 
+// Experimental frame rates above 60 in gameplay (frame_rate.c, AC_FPS_UNLOCK): off by default, flagged under its value
+// as experimental work in progress, and greyed out at 30 FPS, where the 60 fps patch it runs on is off.
+static void row_fps_unlock() {
+    static const char *const vals[] = {"off", "90", "120", "144", "165", "240", "uncapped"};
+    enum { N = sizeof vals / sizeof *vals };
+    static char nums[N][8];
+    const char *names[N];
+    names[0] = menu_text(UI_MENU_OFF);
+    for (int i = 1; i < N - 1; i++) {
+        snprintf(nums[i], sizeof nums[i], "%s FPS", vals[i]);
+        names[i] = nums[i];
+    }
+    names[N - 1] = menu_text(UI_MENU_FPS_UNLOCK_UNCAPPED);
+    if (cfg_int("AC_FPS") < 60) opt_disable_next(UI_MENU_FPS_UNLOCK_NEEDS_60);
+    opt_choice_list("AC_FPS_UNLOCK", UI_MENU_FPS_UNLOCK, vals, names, N, UI_MENU_FPS_UNLOCK_DESC, -1,
+                    menu_text(UI_MENU_FPS_UNLOCK_WIP));
+}
+
 // The menu's name of a TOTK_VK_PRESENT mode (gfx_window_present_mode); NULL for another.
 static const char *present_name(const char *mode) {
     static const struct { const char *mode; UiTextId name; } names[] = {
@@ -831,6 +852,7 @@ static void tab_screen(float scale) {
     row_gpu();
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("AC_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+    opt_toggle("AC_SHADER_INDICATOR", UI_MENU_SHADER_INDICATOR, UI_MENU_SHADER_INDICATOR_DESC);
     opt_group(UI_MENU_GRAPHICS);
     row_output_res();
     rows_upscaling();
@@ -873,6 +895,7 @@ static void tab_screen(float scale) {
 static void tab_game(float scale) {
     opt_begin("##game", scale);
     row_fps_limit();
+    row_fps_unlock();
     row_game_lang();
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("AC_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
@@ -1730,13 +1753,105 @@ static void perf_draw(const MenuTarget *t, float scale) {
     dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, 235), g_perf_text);
 }
 
+// ---- shader preparation: the boot screen's panel and the corner indicator (shader_progress.h)
+// The console window showed these counts and is hidden now (main.c), so the window shows them:
+// - boot (gfx_boot_screen, MenuTarget.boot): a panel in the middle of the black window with the job that runs before
+//   the guest starts, recorded shaders loaded or translated and then recorded pipelines built, and a bar;
+// - in play (AC_SHADER_INDICATOR, on by default): one line in the bottom left corner while the stage libraries are
+//   prebuilt in the background ("Preparing shaders: 120 of 382": minutes after a driver update, when they are built
+//   into the driver's empty cache) or while draws wait for shaders or pipelines ("Compiling shaders: 3"), which is
+//   when the picture stutters. The second kind stays SHADER_HOLD_NS after the last build, so that single builds a
+//   frame apart do not make it flicker.
+#define SHADER_HOLD_NS 1000000000ull
+static char g_shader_text[160];
+
+static void shader_tick(uint64_t now) {
+    static uint64_t busy_ns;
+    static uint32_t busy_n;
+    g_shader_text[0] = 0;
+    uint64_t done, total;
+    int libs = sp_get(SP_LIBRARIES, &done, &total);
+    uint32_t n = gfx_shader_async_pending() + (libs ? 0 : vk_pipeline_inflight());
+    if (n) busy_ns = now, busy_n = n;
+    int busy = busy_ns && now - busy_ns < SHADER_HOLD_NS;
+    if ((!libs && !busy) || !cfg_bool("AC_SHADER_INDICATOR")) return;
+    if (busy) snprintf(g_shader_text, sizeof g_shader_text, menu_text(UI_SHADERS_COMPILING), (int)busy_n);
+    else snprintf(g_shader_text, sizeof g_shader_text, menu_text(UI_SHADERS_PREPARING), (int)done, (int)total);
+}
+
+static void shader_draw(const MenuTarget *t, float scale) {
+    if (!g_shader_text[0]) return;
+    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    float size = ImGui::GetFontSize() * 0.72f, pad = 6 * scale;   // the full performance overlay's text size
+    ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0, g_shader_text);
+    ImVec2 p(12 * scale, (float)t->height - 12 * scale - sz.y - pad * 2);
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(0, 0, 0, 150), 4 * scale);
+    dl->AddText(font, size, ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, 235), g_shader_text);
+}
+
+static void boot_draw(const MenuTarget *t, float scale, int kind, uint64_t done, uint64_t total) {
+    float w = (float)t->width, h = (float)t->height, pw = 620 * scale;
+    ImGui::SetNextWindowPos(ImVec2(w / 2, h / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(pw < w - 24 * scale ? pw : w - 24 * scale, 0));
+    ImGui::Begin("##boot", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(menu_text(UI_SHADERS_BOOT_TITLE));
+    ImGui::Spacing();
+    char line[160];
+    snprintf(line, sizeof line, menu_text(kind == SP_BOOT_SHADERS ? UI_SHADERS_BOOT_SHADERS : UI_SHADERS_BOOT_PIPELINES),
+             (int)done, (int)total);
+    ImGui::ProgressBar(total ? (float)done / (float)total : 0, ImVec2(-FLT_MIN, 0), "");
+    ImGui::TextUnformatted(line);
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", menu_text(UI_SHADERS_BOOT_NOTE));
+    ImGui::PopStyleColor();
+    ImGui::End();
+}
+
+// One picture of the boot screen: the panel while a boot job runs, nothing (0, a black window) otherwise. The game
+// does not run yet, so nothing here reads its state: no cheats, test hooks, performance overlay or menu.
+static int boot_frame(const MenuTarget *t) {
+    uint64_t done = 0, total = 0;
+    int kind = sp_get(SP_BOOT_PIPELINES, &done, &total)  ? SP_BOOT_PIPELINES
+               : sp_get(SP_BOOT_SHADERS, &done, &total) ? SP_BOOT_SHADERS
+                                                        : -1;
+    if (kind < 0 || g_failed_flag()) return 0;
+    uint64_t t0 = plat_now_ns();
+    if (!g_ctx_ok) make_context();
+    float scale = menu_scale(t->height);
+    if (!vk_up(t) || (g_font_scale != scale && !fonts_up(scale))) {
+        rt_log("menu: Dear ImGui Vulkan back end set-up failed; the menu stays closed");
+        g_failed.store(1);
+        return 0;
+    }
+    if (g_style_scale != scale) {
+        ImGui::GetStyle() = g_base_style;
+        ImGui::GetStyle().ScaleAllSizes(scale);
+        g_style_scale = scale;
+    }
+    ImGuiIO &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2((float)t->width, (float)t->height);
+    double dt = g_last_ns ? (t0 - g_last_ns) / 1e9 : 1 / 60.0;
+    io.DeltaTime = (float)(dt < 1e-4 ? 1e-4 : dt > 0.1 ? 0.1 : dt);
+    g_last_ns = t0;
+    ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
+    boot_draw(t, scale, kind, done, total);
+    ImGui::Render();
+    return ImGui::GetDrawData()->TotalVtxCount > 0;
+}
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     *shot = NULL;
+    if (t->boot) return boot_frame(t);
     cheats_frame(frame);   // the data cheats and the buttons of the cheats that need them held
     if (!g_test.parsed) test_parse();
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
     if (g_perf_save.exchange(0)) cfg_save();
     perf_tick(plat_now_ns(), t);
+    shader_tick(plat_now_ns());
     amiibo_tick();
     bool open = g_open.load(std::memory_order_relaxed);
     if (!open) {
@@ -1748,7 +1863,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             if (const char *f = cfg_get("AC_MENU_TEST_FOCUS")) opt_focus_key(f);
             set_open(1);
             open = true;
-        } else if (!g_perf_mode) {
+        } else if (!g_perf_mode && !g_shader_text[0]) {
             return 0;
         }
     }
@@ -1798,6 +1913,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     if (open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
+    shader_draw(t, scale);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;

@@ -261,13 +261,14 @@ static int vtable_ok(void) {
     return ok;
 }
 
-// The version of the frame generation model NGX loaded, {major, minor, build} from the module's version resource
-// (VS_FIXEDFILEINFO, found by its signature), and whether it is the file beside the executable (dir, with its trailing
-// separator) or the driver's. 0 when no such module is in the process, or outside Windows, where the model's version
-// is in its file name and NGX's choice is not looked up: frame generation then stays as NGX reports it.
-static int fg_model_version(unsigned v[3], const wchar_t *dir, int *own) {
+// The version of a model NGX loaded (module: nvngx_dlss.dll, the upscaler's, or nvngx_dlssg.dll, frame generation's),
+// {major, minor, build} from the module's version resource (VS_FIXEDFILEINFO, found by its signature), and whether it
+// is the file beside the executable (dir, with its trailing separator) or the driver's. 0 when no such module is in
+// the process, or outside Windows, where the model's version is in its file name and NGX's choice is not looked up:
+// frame generation then stays as NGX reports it.
+static int ngx_model_version(const wchar_t *module, unsigned v[3], const wchar_t *dir, int *own) {
 #ifdef _WIN32
-    HMODULE m = GetModuleHandleW(L"nvngx_dlssg.dll");
+    HMODULE m = GetModuleHandleW(module);
     HRSRC r = m ? FindResourceW(m, MAKEINTRESOURCEW(1), (LPCWSTR)RT_VERSION) : NULL;
     HGLOBAL g = r ? LoadResource(m, r) : NULL;
     const unsigned char *d = g ? LockResource(g) : NULL;
@@ -284,9 +285,22 @@ static int fg_model_version(unsigned v[3], const wchar_t *dir, int *own) {
         return 1;
     }
 #else
-    (void)v, (void)dir, (void)own;
+    (void)module, (void)v, (void)dir, (void)own;
 #endif
     return 0;
+}
+
+// The upscaler's model for a log line: "; model 310.2.1 beside the executable", or nothing while NGX has not loaded
+// it (it may wait for the first feature) and outside Windows. The model is the player's file, so two machines on the
+// same version of the port can run different ones: a report about DLSS's picture is read with this.
+static const wchar_t *ngx_dir;   // the executable's folder, as vk_dlaa_init gave it to NGX
+static const char *dlss_model_text(char *out, size_t n) {
+    unsigned v[3];
+    int own = 0;
+    out[0] = 0;
+    if (ngx_dir && ngx_model_version(L"nvngx_dlss.dll", v, ngx_dir, &own))
+        snprintf(out, n, "; model %u.%u.%u %s", v[0], v[1], v[2], own ? "beside the executable" : "from the driver");
+    return out;
 }
 
 // AC_NGX_LOG=1 or 2 (test): NGX's own log lines (2: verbose) in the port's log, through the logging callback of
@@ -339,6 +353,7 @@ void vk_dlaa_init(void) {
     common.path_list.length = 1;
     const void *info = &common;
 #endif
+    ngx_dir = wdir;
     // 231313132: the application id NVIDIA's DLSS samples use for builds without an NVIDIA-issued id
     const VkCtx *c = vk_ctx();
     NgxResult r = N.init(231313132ull, wdir, c->instance, c->phys, c->device, vkGetInstanceProcAddr,
@@ -372,7 +387,7 @@ void vk_dlaa_init(void) {
     char fg_model[96] = "";
     unsigned mv[3];
     int own = 0;
-    if (fg && fg_model_version(mv, wdir, &own)) {
+    if (fg && ngx_model_version(L"nvngx_dlssg.dll", mv, wdir, &own)) {
         snprintf(fg_model, sizeof fg_model, "; model %u.%u.%u %s", mv[0], mv[1], mv[2],
                  own ? "beside the executable" : "from the driver");
         if (mv[0] < 310 || (mv[0] == 310 && mv[1] < 4)) {
@@ -389,8 +404,9 @@ void vk_dlaa_init(void) {
 #else
     const char *model = "libnvidia-ngx-dlss.so.<version> next to astralchain";
 #endif
-    rt_log("dlaa: NGX up; DLSS %s%s%s%s", avail ? "available" : "NOT available (is ", avail ? "" : model,
-           avail ? "" : "?)", driver ? "; the driver needs an update" : "");
+    char dm[96];
+    rt_log("dlaa: NGX up; DLSS %s%s%s%s%s", avail ? "available" : "NOT available (is ", avail ? "" : model,
+           avail ? "" : "?)", driver ? "; the driver needs an update" : "", dlss_model_text(dm, sizeof dm));
 }
 
 // ---------------------------------------------------------------- where the upscaler runs in Astral Chain's frame
@@ -1053,8 +1069,10 @@ static int dl_create(VkCommandBuffer cb, struct Size *e, int hdr, const char *wh
     double ms = (double)(plat_now_ns() - t0) / 1e6;
     *res = r;
     if (!NGX_OK(r) || !e->feat) return e->feat = NULL, 0;
-    rt_log("dlaa: DLSS feature created at %ux%u to %ux%u, quality value %d, preset %c, %s colour, in %.1f ms (%s)", w, h,
-           ow, oh, q, q == 0 ? 'M' : q == 3 ? 'L' : 'K', hdr ? "linear" : "LDR", ms, where);
+    char dm[96];
+    rt_log("dlaa: DLSS feature created at %ux%u to %ux%u, quality value %d, preset %c, %s colour, in %.1f ms (%s)%s", w, h,
+           ow, oh, q, q == 0 ? 'M' : q == 3 ? 'L' : 'K', hdr ? "linear" : "LDR", ms, where,
+           dlss_model_text(dm, sizeof dm));
     return 1;
 }
 
@@ -1682,9 +1700,19 @@ void vk_dlaa_pass(VkExec *ex) {
 // nothing. Written at each present on the replay thread, read by the menu's.
 static const char *running;
 
+// The game's SMAA (vk_dlaa_skip_draw, below): a draw of it was met and skipped; the skip was wanted in this frame.
+#define SMAA_MISS_FRAMES 600
+static int smaa_found, smaa_wanted;
+
 // At each present: the backend for the next frame (pick), the texture bias that goes with upscaling, and the frame's
 // state. Returns 1 when the frame that ends here was sharpened before its HUD (sharpen): the present copies it.
 int vk_dlaa_frame(void) {
+    static int smaa_missed;
+    if (smaa_wanted && !smaa_found && ++smaa_missed == SMAA_MISS_FRAMES)
+        rt_log("dlaa: WARNING: no draw of the game's SMAA met in %d frames that wanted it skipped (its fragment shaders "
+               "have other input ids than vk_dlaa.c knows): SMAA stays on, over the upscaler's picture or with "
+               "anti_aliasing = off", SMAA_MISS_FRAMES);
+    smaa_wanted = 0;
     int sharpened = D.sharp_done;
     D.sharp_done = 0;
     D.fg_rep_ok = 0, D.fg_z = VK_NULL_HANDLE;   // frame generation took this frame's (vk_dlaa_fg_inputs)
@@ -1789,6 +1817,7 @@ const char *vk_dlaa_upscaler_name(void) {
 // (vk_dlaa_pass marks the frame resolved where the scene ends) and the blending pass then copies the upscaled picture.
 // With anti_aliasing = off and no upscaler, SMAA's passes are skipped the same way and the blend copies the composite.
 // Match guest shader inputs across host translator versions. The edge shader has two binding variants.
+// An IN_VERSION change in gfx_shader.c gives other ids; a frame dump's passes.txt prints their prefixes ("ids").
 static const uint8_t smaa_edges[32] = {
     0xb3, 0x83, 0xe8, 0x01, 0xa3, 0x1e, 0x6d, 0xbf, 0xd4, 0x1b, 0xd2, 0x77, 0x25, 0xf6, 0xbd, 0xef,
     0x98, 0x76, 0x97, 0x31, 0xd7, 0x49, 0xf4, 0xe8, 0xd1, 0xd6, 0x96, 0xf7, 0xbd, 0xc0, 0xbf, 0x85
@@ -1803,24 +1832,21 @@ static const uint8_t smaa_weights[32] = {
 };
 
 int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
-    static int found, reported;
-    static uint64_t evals_seen;
     // SMAA comes after the AA point; only a resolved frame skips it, or every frame with anti_aliasing = off and no
     // upscaler running
     if (!fs || !(D.resolved || (!dl_active() && !cfg_smaa()))) return 0;
-    if (found != 3 && !reported && D.evals - evals_seen > 3600) {
-        reported = 1;
-        rt_log("dlaa: incomplete SMAA match after %llu frames: "
-               "edge/weight match mask %d", (unsigned long long)(D.evals - evals_seen), found);
-    }
-    if (!evals_seen) evals_seen = D.evals;
+    smaa_wanted = 1;
     const uint8_t *id = gfx_shader_input_id(fs);
-    int edges = !memcmp(id, smaa_edges, 32) || !memcmp(id, smaa_edges_alt, 32);
-    int weights = !memcmp(id, smaa_weights, 32);
+    int edges = !memcmp(id, smaa_edges, sizeof smaa_edges) || !memcmp(id, smaa_edges_alt, sizeof smaa_edges_alt);
+    int weights = !memcmp(id, smaa_weights, sizeof smaa_weights);
     int match = edges | (weights << 1);
-    if (match && !(found & match)) {
-        found |= match;
-        rt_log("dlaa: %s", edges ? "skipping SMAA edge detection" : "clearing SMAA blend weights");
+    if (match && !(smaa_found & match)) {
+        smaa_found |= match;
+        uint64_t prefix;
+        memcpy(&prefix, id, sizeof prefix);
+        rt_log("dlaa: %s (%s; fragment shader input id %016llx)",
+               edges ? "skipping SMAA edge detection" : "clearing SMAA blend weights",
+               D.resolved ? "the temporal AA runs" : "anti_aliasing = off", (unsigned long long)prefix);
     }
     if (edges) return 1;
     if (weights) {   // zero weights: the blending pass passes the picture through

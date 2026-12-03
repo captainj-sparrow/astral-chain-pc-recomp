@@ -737,8 +737,12 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
         goto out;
     }
     Str b = {0};
-    sp(&b, "vs %016llx fs %016llx prog %llu prim %d\n", (unsigned long long)shader_hash(s->vs),
-       (unsigned long long)shader_hash(s->fs), (unsigned long long)(ex->prog ? ex->prog->serial : 0), s->prim);
+    uint64_t ids[2] = {0, 0};   // the first 8 bytes of the input ids, which code that knows a game shader compares
+    if (s->vs) memcpy(&ids[0], gfx_shader_input_id(s->vs), 8);   // (vk_dlaa.c's SMAA): unlike the SPIR-V hashes, the
+    if (s->fs) memcpy(&ids[1], gfx_shader_input_id(s->fs), 8);   // same under every translator and on every GPU
+    sp(&b, "vs %016llx fs %016llx prog %llu prim %d ids vs %016llx fs %016llx\n", (unsigned long long)shader_hash(s->vs),
+       (unsigned long long)shader_hash(s->fs), (unsigned long long)(ex->prog ? ex->prog->serial : 0), s->prim,
+       (unsigned long long)ids[0], (unsigned long long)ids[1]);
     for (int i = 0; i < 16; i++) {
         uint32_t w = ex->pipe.vattr[i];
         if (!w) continue;

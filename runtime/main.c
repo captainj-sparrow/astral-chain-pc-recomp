@@ -576,7 +576,17 @@ static int main_body(int argc, char **argv) {
     }
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
+    // A game started outside a terminal (the file manager, a shortcut, Steam) gets a console window from Windows, which
+    // showed the log. It is closed here (in Steam's Big Picture mode it took the focus from the controller
+    // when the game ended): the log is in logs/astralchain.log all the same, and the shader preparation it was watched
+    // for is drawn in the game's window (boot.c boot_wait, ui/menu.cpp). console = show keeps it. A start from a
+    // terminal keeps its output: that console is the terminal's. The window is there for the first moments of the
+    // process, until this line: making astralchain.exe a GUI program would avoid that, but a terminal does not wait
+    // for one and shows none of its output, which the probes and every scripted check need.
+    int console_closed = !mode && !strcmp(cfg_value("AC_CONSOLE"), "hide") && plat_console_close();
     log_open(!mode);
+    if (console_closed)
+        rt_log("console: window closed (console = show keeps it); the log is %s", rt_log_path() ? rt_log_path() : "off");
     ui_text_init();
     if (!mode) {
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints

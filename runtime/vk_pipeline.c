@@ -52,6 +52,7 @@
 #include "host.h"
 #include "nvn_hmap.h"
 #include "platform/platform.h"
+#include "shader_progress.h"
 #include "tex.h"
 
 #define LOG_ONCE(...) do { static volatile int32_t once_; if (!plat_xchg32(&once_, 1)) rt_log(__VA_ARGS__); } while (0)
@@ -2087,6 +2088,7 @@ static void pipe_worker(void *arg) {
         if (j->prebuild) {
             if (pipe) K.built++;
             else K.failed++;
+            sp_step(SP_BOOT_PIPELINES);
             K.promoted += j->demanded;
             if (!--K.left && !K.loading) prebuild_report();
         }
@@ -2134,6 +2136,10 @@ static void workers_drain(void) {
     while (U.running) plat_cond_wait(&done_cv, &P.lock);
     plat_mutex_unlock(&P.lock);
 }
+
+// Pipelines a draw waits for or that build in the background, queued or running: the menu's shader indicator. Read
+// without P.lock: a count a moment old is enough.
+uint32_t vk_pipeline_inflight(void) { return __atomic_load_n(&A.inflight, __ATOMIC_RELAXED); }
 
 void vk_pipeline_async_enable(void) {
     U.on = strcmp(cfg_value("AC_PIPE_WAIT"), "draw") != 0;
@@ -2408,6 +2414,7 @@ static void warm_builder(void *arg) {
             P.stats.failures++, K.failed++;
             rt_log("vk_pipeline: graphics pipeline not built: pipeline creation failed");
         }
+        sp_step(SP_BOOT_PIPELINES);
         K.promoted += j->demanded;
         K.left--;
         if (!--A.inflight) plat_cond_broadcast(&A.idle);
@@ -2498,6 +2505,7 @@ void vk_pipeline_prewarm(void) {
     plat_mutex_unlock(&P.lock);
     free(ids), free(sh);
 
+    sp_begin(SP_BOOT_PIPELINES, queued);
     PlatThread *t[64];
     int nt = 0;
     for (int i = 0; i < cpus && i < 64 && queued; i++)
@@ -2508,6 +2516,7 @@ void vk_pipeline_prewarm(void) {
             rt_log("vk_pipeline: prewarm: %u of %u pipelines, %.0f ms", K.built + K.failed, queued, now_ms() - t1);
     plat_mutex_lock(&P.lock);
     while (K.left) plat_cond_wait(&done_cv, &P.lock);   // jobs a pool worker took
+    sp_end(SP_BOOT_PIPELINES);
     rt_log("vk_pipeline: prewarm: %zu records in %s: %u pipelines built, %u failed, %u already built, %u dropped "
            "(shader neither cached nor stored); shaders %.0f ms, pipelines %.0f ms on %d threads, total %.0f ms",
            n, K.path, K.built, K.failed, known, dropped, t1 - t0, now_ms() - t1, nt, now_ms() - t0);
@@ -3050,6 +3059,7 @@ static void lb_worker(void *arg) {
             plat_mutex_lock(&LB.stat);
             LB.done++;
             plat_mutex_unlock(&LB.stat);
+            sp_step(SP_LIBRARIES);
             continue;
         }
         // kept entries enter the shader cache; the rewarm's are private copies, released after their build
@@ -3071,8 +3081,10 @@ static void lb_worker(void *arg) {
         plat_mutex_lock(&LB.stat);
         LB.done++;
         plat_mutex_unlock(&LB.stat);
+        sp_step(SP_LIBRARIES);
     }
     if (!plat_dec32(&LB.running)) {
+        sp_end(SP_LIBRARIES);
         lb_report(LB.stop ? "stopped" : "done");
         if (LB.rewarm && !LB.stop) dc_rewarm_done();
     }
@@ -3188,6 +3200,7 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     if ((size_t)t > n) t = (int)n;
     LB.t0 = now_ms();
     LB.running = t;
+    sp_begin(SP_LIBRARIES, n);
     int started = 0;
     for (int i = 0; i < t; i++)
         if ((LB.th[started] = plat_thread_new(lb_worker, NULL, "lib prebuild"))) started++;

@@ -288,6 +288,23 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
 - Driver data. The NVN driver keeps a per-stage constant bank (c0) that shaders read for things like point size, dispatch size and base instance. The back end fills it the way the driver does.
 - Shaders: the Ryujinx translator 1.3.2 with MacNativeGames' patches and ours (`tools/xlate/patches/`), built with .NET 10 NativeAOT as `ac_xlate.exe` and run as a separate process. Its SPIR-V goes to Vulkan directly. `tools/prepare_shaders.py` and `astralchain.exe --prepare-shaders` translate and compile the variants of MacNativeGames' shared list ahead of play (29,587 for 1.4.3); the rest are translated on first use and cached on disk.
 - Pipelines: `VK_EXT_graphics_pipeline_library` where the driver has it. Shader stages are compiled ahead into libraries; a draw that meets a new state links them at once (fast link), and an optimised pipeline replaces the linked one when a background thread finishes it. Pipeline keys seen in play are saved and built at boot. A draw whose pipeline is not ready is skipped when one of its pass's targets was rendered in the previous frame, and waits otherwise, so one-shot passes are never lost; a full-screen draw is skipped as well rather than waiting (`AC_PIPE_SKIP`); the stage libraries a waiting draw needs are built on idle workers in parallel (`AC_PIPE_WAIT`). Without the extension, a missing pipeline is built on a worker and the draw waits or is skipped by the same rule.
+- Shader preparation shown in the window (`shader_progress.c`, `boot.c` `boot_wait`, `ui/menu.cpp`). The
+  counts of the boot prewarm were only in the log, which players read in the console window Windows opens beside a
+  console program; that window took the focus from the controller in Steam's Big Picture mode when the game ended.
+  A game started outside a terminal now closes it at start (`console = hide`, the default; `show` keeps it; a start
+  from a terminal keeps the terminal's output), and the window shows the preparation instead. A prewarm longer than
+  1.5 s opens the game's window early with a panel, "Preparing shaders", a bar, and "Shaders: n of m" (recorded
+  shaders loaded, or translated again after a port update) and then "Pipelines: n of m" (recorded pipelines built,
+  slow after a driver update), 20 pictures a second, and a black picture at its end; a shorter one opens the window
+  at the game's first present as before (with warm caches the wait was 1.3 s and 3.0 s in two starts on an RTX A1000
+  laptop, so such a start may show the panel for a moment). In play, `shader_indicator = 1` (the default, a row of the
+  Screen tab) draws one line in the bottom left corner: "Preparing shaders: n of m" while the stage libraries are
+  prebuilt in the background, and "Compiling shaders: n" while draws wait for translations or pipelines, kept 1 s
+  after the last one. Checked with `AC_TEST_PREWARM_MS=15:400`, which makes each step sleep (8.2 s of prewarm):
+  both pictures as described, the game started after it, no validation error. Not checked: an HDR10 swapchain, the
+  SDL window of the Linux build, a real driver update. Left out: making `astralchain.exe` a GUI program, which would
+  also spare the console's first moments, because a terminal neither waits for one nor shows its output, which the
+  probes and scripted checks need.
 - Resolution. Patch sets make the game read its output, swapchain and scene sizes from the patch page
   (MacNativeGames' sites); `resolution.c` sets them from `output_res` and `render_scale` and grows the texture heap
   and the application pool to match. Astral Chain 1.0.1 has no output set: there the `res` set does the same at the
@@ -309,7 +326,16 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   `rt_res_gbuf_w1`, `rt_res_bufroot_w1`): at 3840x2160 the fixed size ran full in play and the allocator crashed.
   1.0.1 has no `aspect` set and no HUD layouts for other shapes; its wider pictures come from the `wide` set below. The
   game always renders its picture at its own size: nothing enlarges its render targets from outside (the former
-  `ssaa`). When the window is larger than the output, `vk_fsr.c` runs AMD FSR 1 (EASU, RCAS) on the present. An
+  `ssaa`). When the window is larger than the output, `vk_fsr.c` runs AMD FSR 1 (EASU, RCAS) on the present. When it
+  is smaller on at least one axis, `shaders/downscale.comp` takes EASU's place and filters each axis on its own: an
+  area average where the axis is reduced, Lanczos 2 kept between the two middle texels where it is enlarged, then
+  RCAS. Both can happen at once with the wide view below: 3840x2160 on a 5120x1440 screen is reduced in height and
+  enlarged in width. Up to 1.24.0 the area average did both axes, and at 3840 -> 5120 two columns of every four were
+  copies of one texel and two were mixes of two: on a frame of the opening motorway drawn with the 32:9 camera, the
+  mean step between neighbouring columns varied by 2.01 times with the column's place in its group of four (2.49
+  after RCAS 80), and by 1.19 times (1.33) with Lanczos 2. A slanted edge then alternated hard and soft steps, which a
+  player on a 32:9 screen with `output_res = 3840x2160` and DLSS reported as a more jagged picture. `--probe-window`
+  compares the pass with the same filter computed on the CPU. An
   `output_res` that is not 16:9 (more than 1% off, `res_is_16x9`) also switches on the
   `aspect` patch set, which hands the output's ratio to the camera, and `romfs.c` `overlay_init` loads the
   `romfs-patches-<w>x<h>` overlay for it when it exists (`tools/make_romfs_patches.py --aspect`, laid out by
@@ -468,7 +494,11 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   alternating per frame), the bloom chain reads it at half size and down, a composite tonemaps, SMAA anti-aliases and
   the HUD is drawn over the result. The AA arms on the first light-target pass after a prepass and runs, in place on
   the light target, at the first pass a quarter as wide (the bloom's third level), so the bloom, the composite and the
-  HUD read the resolved picture; the game's SMAA edge and weight passes are skipped meanwhile. The scene's draws get a
+  HUD read the resolved picture; the game's SMAA edge and weight passes are skipped meanwhile
+  (and in every frame with `anti_aliasing = off` and no upscaler). Their fragment shaders are known by input id, which
+  no translator change or host answer alters; up to 1.25.0 they were known by SPIR-V hash, the constants had gone
+  stale and `off` showed the same picture as `smaa`. The log warns when no SMAA draw is met in 600 frames
+  that wanted it skipped. The scene's draws get a
   sub-pixel Halton viewport jitter. Motion vectors start from the camera: the camera block is the scene draws' vertex c3
   (256 bytes: view, projection, view-projection, inverse view), and one reprojection matrix (last frame's
   view-projection times the inverse of this frame's, in double precision on the CPU) takes every depth pixel to last

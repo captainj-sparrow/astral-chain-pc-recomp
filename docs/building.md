@@ -115,11 +115,15 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    `--patches` builds in the frame-rate, resolution and other patch sets, switchable at run time. The link copies
    `SDL3.dll`, `libiconv-2.dll` and `libopus-0.dll` next to the exe.
    For Xbox and PlayStation button prompts (the Controls tab's *Button prompts* row), build the button mods' overlays
-   from the emulator mods with `tools\make_prompts_folders.py` (defaults read `controller-ui\`):
-   they write the two `romfs-patches-*` folders, which `build_game.py` copies next to `astralchain.exe` like
+   with `tools\make_prompts_folders.py` (defaults read `controller-ui\xbox.glyphs` and `playstation.glyphs`, the
+   blocks the mods' authors redrew, and the extracted RomFS): they write the two `romfs-patches-*` folders, which `build_game.py` copies next to `astralchain.exe` like
    `romfs-patches`. The default `prompts = auto` loads the mod of the controller in use at the first run (no
    restart needed); the Controls tab shows and changes it. Each mod is drawn for one gamepad layout (a loaded mod
-   forces it: Xbox for the Xbox mod, PlayStation for the PlayStation mod).
+   forces it: Xbox for the Xbox mod, PlayStation for the PlayStation mod). The glyphs are one texture repeated in
+   `ui_core.dtt` and every `ui_core_<lang>.dtt`, so the tool draws them into all ten and the prompts follow every game
+   language. A new version of a mod comes as an emulator mod: `--make-glyphs <mod> controller-ui\<name>.glyphs` keeps
+   only its redrawn blocks; its `.dtt` files are game archives and stay out of the repository (the tool's header has
+   the details).
 
 6. Prepare the shaders (once per build folder and translator). It reads the variants players met from
    `generated\shader-answers.bin` (recorded in play; `tools\prepare_shaders.py --recordings` turns a recording into it)
@@ -335,6 +339,12 @@ A change to the button prompts (`tools/make_prompts_folders.py`, `runtime/romfs.
 `astralchain.exe --probe-cfg`, which checks the prompts pick and folders (input_map.c); a change to the settings
 passes it too.
 
+A change to the boot screen or the shader indicator (`runtime/boot.c` `boot_wait`, `runtime/shader_progress.c`,
+`runtime/ui/menu.cpp`) is checked with a slowed preparation:
+`run_game.py build101 --seconds 30 --env AC_TEST_PREWARM_MS=15:400 --env AC_TEST_BOOT_SHOT=<boot.png> --env
+AC_PRESENT_SHOT=<play.png>` (each boot step sleeps 15 ms, each library step 400 ms): the log says "the prewarm takes
+over 1500 ms: its progress is shown in the window", the first picture shows the panel and the second the corner line.
+
 The lifter (`recomp/`) and the CPU headers (`runtime/cpu.h`, `runtime/simd.h`) are checked against Unicorn. Every lifter
 change passes these, all run with `.venv`:
 
@@ -365,7 +375,10 @@ exe's own version first, then of the other one. `--probe-xess` runs Intel XeSS o
 saying so, without `libxess.dll` or on a GPU XeSS cannot use); a change to `runtime/vk_dlaa.c` or `runtime/vk_xess.c`
 also wants a scripted run into play with `AC_UPSCALING=xess` (and `AC_UPSCALING_QUALITY=performance` for the
 upscaled path), whose log counts the frames resolved, with the scene and output sizes, and the history resets;
-`AC_ANTI_ALIASING=dlaa|xess|fsr3` in the environment still runs that upscaler in its native mode. A change to
+`AC_ANTI_ALIASING=dlaa|xess|fsr3` in the environment still runs that upscaler in its native mode. A change to the
+present's scaling (`runtime/vk_fsr.c`, `runtime/shaders/downscale.comp`) passes `--probe-window`, which shows a noise
+picture over the window at three crops (enlarged across and reduced down, reduced both ways, reduced across and
+enlarged down) and compares every pixel with the same filter computed on the CPU, within one 8-bit step. A change to
 `recomp/patches-v101.txt`'s `scene` set or to `resolution.c`'s scene sizes wants such a run per mode, in handheld
 (`AC_OPERATION_MODE=handheld`) too.
 A change to the DLCs (`runtime/dlc.c`, `runtime/quest.c`, the sets `quest` and `questmenu`, a file of `dlc/`) passes

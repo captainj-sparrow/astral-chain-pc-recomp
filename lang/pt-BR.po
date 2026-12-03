@@ -209,6 +209,38 @@ msgctxt "UI_PERF_LINE_FPS_FG"
 msgid "%.0f fps (%.0f x%d FG)"
 msgstr "%.0f fps (%.0f x%d FG)"
 
+msgctxt "UI_MENU_SHADER_INDICATOR"
+msgid "Shader indicator"
+msgstr "Indicador de shaders"
+
+msgctxt "UI_MENU_SHADER_INDICATOR_DESC"
+msgid "A line in the bottom left corner while shaders are compiled or prepared in the background. The picture can stutter meanwhile, mostly in the first minutes after an update of the game or of the graphics driver."
+msgstr "Uma linha no canto inferior esquerdo enquanto os shaders são compilados ou preparados em segundo plano. A imagem pode travar nesse meio-tempo, principalmente nos primeiros minutos após uma atualização do jogo ou do driver de vídeo."
+
+msgctxt "UI_SHADERS_PREPARING"
+msgid "Preparing shaders: %d of %d"
+msgstr "Preparando shaders: %d de %d"
+
+msgctxt "UI_SHADERS_COMPILING"
+msgid "Compiling shaders: %d"
+msgstr "Compilando shaders: %d"
+
+msgctxt "UI_SHADERS_BOOT_TITLE"
+msgid "Preparing shaders"
+msgstr "Preparando shaders"
+
+msgctxt "UI_SHADERS_BOOT_NOTE"
+msgid "This takes longer at the first start after an update of the game or of the graphics driver. The next starts are short."
+msgstr "Isso demora mais na primeira inicialização após uma atualização do jogo ou do driver de vídeo. As próximas inicializações são rápidas."
+
+msgctxt "UI_SHADERS_BOOT_SHADERS"
+msgid "Shaders: %d of %d"
+msgstr "Shaders: %d de %d"
+
+msgctxt "UI_SHADERS_BOOT_PIPELINES"
+msgid "Pipelines: %d of %d"
+msgstr "Pipelines: %d de %d"
+
 msgctxt "UI_MENU_GRAPHICS"
 msgid "Picture"
 msgstr "Imagem"
@@ -576,6 +608,26 @@ msgstr "30 FPS"
 msgctxt "UI_MENU_FPS_60"
 msgid "60 FPS"
 msgstr "60 FPS"
+
+msgctxt "UI_MENU_FPS_UNLOCK"
+msgid "Above 60 FPS (experimental, WIP)"
+msgstr "Acima de 60 FPS (experimental, em desenvolvimento)"
+
+msgctxt "UI_MENU_FPS_UNLOCK_DESC"
+msgid "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be skipped). Read live."
+msgstr "Experimental, em desenvolvimento. Permite que a jogabilidade passe de 60 FPS, até a taxa escolhida; as cenas continuam a 60. Muitos tempos ainda estão errados acima de 60 FPS: animações da interface, lógica do jogo, padrões de chefes, comportamento de NPCs e janelas de entrada (o vídeo de abertura não pode ser pulado). Lido em tempo real."
+
+msgctxt "UI_MENU_FPS_UNLOCK_UNCAPPED"
+msgid "Uncapped"
+msgstr "Sem limite"
+
+msgctxt "UI_MENU_FPS_UNLOCK_WIP"
+msgid "experimental, WIP"
+msgstr "experimental, em desenvolvimento"
+
+msgctxt "UI_MENU_FPS_UNLOCK_NEEDS_60"
+msgid "Needs 60 FPS"
+msgstr "Requer 60 FPS"
 
 msgctxt "UI_MENU_REALTIME"
 msgid "Game speed follows the clock"

@@ -1339,6 +1339,12 @@ int plat_is_wine(void) {
     return nt && GetProcAddress(nt, "wine_get_version") != NULL;
 }
 
+int plat_console_close(void) {
+    DWORD ids[2];
+    if (!GetConsoleWindow() || GetConsoleProcessList(ids, 2) != 1) return 0;
+    return FreeConsole() != 0;
+}
+
 int plat_stderr_path(char *out, size_t cap) {
     HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
     wchar_t w[WPATH];

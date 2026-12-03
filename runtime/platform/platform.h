@@ -427,6 +427,10 @@ int plat_os_version(char *out, size_t cap);
 int plat_is_wine(void);                                   // 1 when the Windows build runs under Wine; 0 elsewhere
 // The file the process's stderr (the log) goes to, as a UTF-8 path; 0 when stderr is not a file (a console, a pipe).
 int plat_stderr_path(char *out, size_t cap);
+// Closes the console window the system opened for this process alone (a start from the file manager, a shortcut or a
+// game launcher: Windows gives a console program one). 1 when it was closed; 0 when there is none or another process
+// shares it (a start from a terminal, whose window it is) and elsewhere. stdout and stderr go nowhere afterwards.
+int plat_console_close(void);
 
 // ---- desktop: the in-game menu's "Copy system info" and "Open log folder"
 int plat_clipboard_set(const char *utf8);                 // replaces the clipboard's text; 1 on success

@@ -18,6 +18,7 @@
 #include "mods.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
+#include "shader_progress.h"
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "platform/platform.h"
@@ -302,6 +303,31 @@ static void prewarm_main(void *arg) {
     return;
 }
 
+// Waits for the prewarm. A wait longer than BOOT_SCREEN_MS (shaders translated again after a port update, pipelines
+// built into a driver's empty cache after a driver update: minutes on a slow machine) opens the game's window early
+// and shows the progress in it (gfx_boot_screen, ui/menu.cpp boot_draw), BOOT_SCREEN_HZ times a second; the console
+// window that showed the counts is closed (main.c). A shorter wait changes nothing: the window opens at the game's
+// first present as before. With warm caches the wait was 1.3 s and 3.0 s in two starts on an RTX A1000 laptop (332
+// and 375 recorded pipelines), so such a start may show the panel for a moment; at 0.7 s it did in both.
+// AC_TEST_PREWARM_MS (shader_progress.c) makes a long wait for a test. The last picture is black, so the panel does
+// not stay until the game presents. Not without a GPU, and not in a --shot run, whose picture must not depend on
+// timing.
+#define BOOT_SCREEN_MS 1500
+#define BOOT_SCREEN_HZ 20
+static void boot_wait(PlatThread *warm) {
+    const char *gpu = rt_config()->gpu;
+    int can = !(gpu && !strcmp(gpu, "null")) && !rt_config()->shot, shown = 0;
+    uint64_t t0 = plat_now_ms();
+    while (!plat_thread_join_ns(warm, 1000000000ull / BOOT_SCREEN_HZ)) {
+        if (!can || plat_now_ms() - t0 < BOOT_SCREEN_MS || !sp_boot_active()) continue;
+        if (!shown) rt_log("boot: the prewarm takes over %d ms: its progress is shown in the window", BOOT_SCREEN_MS);
+        const char *ts = cfg_get("AC_TEST_BOOT_SHOT");   // a test switch: the window's 20th boot picture, as a PNG
+        if (++shown == 20 && ts && *ts) vk_present_shot(ts);
+        gfx_boot_screen();
+    }
+    if (shown) gfx_boot_screen();   // no job runs any more: a black window
+}
+
 // The scene size and an output_res = auto were decided from the settings before the device existed (resolution.c
 // res_init); with the device up and before the game makes its render targets, what can really upscale here is known
 // (vk_dlaa.c vk_dlaa_upscaler_ok) and the sizes follow it (res_settle). Without a GPU (AC_GPU=null) nothing renders.
@@ -337,7 +363,7 @@ void rt_boot(void) {
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
     hostfn_seal();
     uint64_t held = plat_now_ms();
-    if (warm) plat_thread_join(warm);
+    if (warm) boot_wait(warm);
     else vk_pipeline_prewarm();
     settle_resolution();
     held = plat_now_ms() - held;
