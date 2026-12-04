@@ -792,15 +792,24 @@ void rt_fps_talk_state_w8(Cpu *c) {
 // flag ([[x19+8]+0x9F0], which it clears on entry and sets while a line plays) as the last run left it.
 static int talk_skip(void) { return cut60_now && !rt_fps_ticks(); }
 
+// Pad 0's just-pressed edge bitmask (main+0x5A2D30 reads [*(main+0xDBC4A8) + 4] & 0x30 for A or X). The pad update
+// (main+0x577000) runs every game frame and clears the edge on the next one, so skipping the interactive talk commands
+// (main+0x443E50, main+0x446300) on a 0-tick frame drops any A/X press that lands on that frame.
+static int talk_skip_input(void) {
+    if (!talk_skip()) return 0;
+    const uint32_t volatile *pad = *(const uint32_t volatile *const volatile *)((uintptr_t)MOD_MAIN_BASE + 0xDBC4A8ull);
+    return !(pad && (pad[1] & 0x30u));
+}
+
 void rt_fps_talk_clear(Cpu *c) {   // str wzr, [x8, #0x9f0]: the talking flag, cleared on a run
-    if (!talk_skip()) *(uint32_t volatile *)(uintptr_t)(c->x[8] + 0x9F0) = 0;
+    if (!talk_skip_input()) *(uint32_t volatile *)(uintptr_t)(c->x[8] + 0x9F0) = 0;
 }
 void rt_fps_talk_busy_w8(Cpu *c) {   // ldr w8, [x24, #0x28]: nonzero returns at once; 1 on a skipped frame
-    c->x[8] = talk_skip() ? 1u : *(uint32_t volatile *)(uintptr_t)(c->x[24] + 0x28);
+    c->x[8] = talk_skip_input() ? 1u : *(uint32_t volatile *)(uintptr_t)(c->x[24] + 0x28);
 }
 // mov w20, #1: that return's value, 0 (still running) on a skipped frame. A helper may only change caller-saved
 // registers, so it sets w8 (dead on the way out) and the site's `mov w20, w8` copies it.
-void rt_fps_talk_ret_w8(Cpu *c) { c->x[8] = talk_skip() ? 0u : 1u; }
+void rt_fps_talk_ret_w8(Cpu *c) { c->x[8] = talk_skip_input() ? 0u : 1u; }
 
 // The voiced talk command (main+0x446C40, with its variant main+0x447600 behind [x19+0x4C]): while its voice
 // ([x19+0x60]) is still in the sound engine it waits, and then counts [x19+0x68] / [x19+0x70] down from 0.5 s by
@@ -823,7 +832,7 @@ void rt_fps_voiced_state_w8(Cpu *c) {   // ldr w8, [x19, #0x24]
 // the voice until the line is over and returns 1; any other state returns 0 (still running) at once. In a cutscene at
 // 60 it reads 2 on frames without a whole 30 fps tick, so it starts and ends lines on the frames it would at 30.
 void rt_fps_msg_state_w8(Cpu *c) {
-    c->x[8] = talk_skip() ? 2u : *(uint32_t volatile *)(uintptr_t)(c->x[19] + 0x24);
+    c->x[8] = talk_skip_input() ? 2u : *(uint32_t volatile *)(uintptr_t)(c->x[19] + 0x24);
 }
 
 void rt_fps_talk_wait_s1(Cpu *c) {   // ldr s1, [x8|x9, #0xd0] (the step) at a countdown: the whole ticks at 60
