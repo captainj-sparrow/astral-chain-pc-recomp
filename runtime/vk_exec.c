@@ -995,7 +995,7 @@ void vk_exec_pass_begin(VkExec *ex) {
     resolve_rt(ex);
     vk_contact_pass_begin(ex);
     vk_ao_pass(ex);     // after the opaque lighting, before the transparents (vk_ao.c)
-    vk_dlaa_pass(ex);   // DLAA runs before the bloom chain's first pass (vk_dlaa.c)
+    vk_dlaa_pass(ex);   // tracks the scene and bloom transition (vk_dlaa.c)
     VkClearValue clv[9];
     uint32_t cl = ex->npclear ? clears_fold(ex, clv) : 0;   // before the barrier: clears that do not fold are recorded
     // Keep the logical target and original render area, sample count and scale even when the attachment is unused.
@@ -1078,10 +1078,51 @@ void vk_exec_pass_begin(VkExec *ex) {
     ex->in_pass = 1;
 }
 
+// AC_COMPACT_BLOOM keeps the near glow through 1/8 resolution. The two
+// coarsest levels spread a highlight over the largest area. Leave their
+// passes intact but supply black to the additive reconstruction. Match the
+// descending HDR sequence before touching small targets (size alone also
+// matches unrelated effects). AC_COMPACT_BLOOM=0 restores the full chain.
+static void compact_bloom(VkExec *ex) {
+    static int enabled = -1;
+    static unsigned level, reported;
+    if (enabled < 0) enabled = rt_knob("COMPACT_BLOOM", "1");
+    if (!enabled) return;
+    unsigned size[2];
+    res_scene_size(size);
+    unsigned w = ex->pass_w, h = ex->pass_h;
+    if (!w || !h || w >= size[0] || h >= size[1]) {
+        level = 0;
+        return;
+    }
+    if (ex->pass_ncolor != 1 || !ex->color[0].image || ex->depth.image || ex->pass_layers != 1) return;
+    VkFormat f = ex->color[0].format;
+    if (f != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && f != VK_FORMAT_R16G16B16A16_SFLOAT) return;
+
+    unsigned d = 4;
+    while (d <= 32 && (abs((int)(w * d) - (int)size[0]) >= (int)d ||
+                       abs((int)(h * d) - (int)size[1]) >= (int)d)) d *= 2;
+    if (d > 32) return;
+    if (d == 4 || (level && d <= 2 * level)) level = d;
+    else level = 0;
+    if (!level || !RT_KNOB_ON(enabled)) return;
+    if (!(reported & d)) {
+        rt_log("compact bloom: %s 1/%u (%ux%u)", d < 16 ? "keeping" : "excluding", d, w, h);
+        reported |= d;
+    }
+    if (d < 16) return;
+    VkClearAttachment black = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+    VkClearRect rect = {{{0, 0}, {w, h}}, 0, 1};
+    vkCmdClearAttachments(ex->cb, 1, &black, 1, &rect);
+    ex->recorded++;
+    ex->fb_dirty |= 1;
+}
+
 void vk_exec_pass_end_why(VkExec *ex, int why) {
     if (!ex->in_pass) return;
     BC.ended[why]++;
     vk_exec_oq_pass_end(ex);
+    compact_bloom(ex);
     vkCmdEndRendering(ex->cb);
     ex->recorded++;
     ex->in_pass = 0;
