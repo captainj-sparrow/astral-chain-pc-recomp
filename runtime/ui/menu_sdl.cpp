@@ -40,7 +40,7 @@ static ImGuiKey key_of(SDL_Scancode sc) {
 }
 
 extern "C" void menu_sdl_event(const SDL_Event *e) {
-    float d = (float)gfx_window_sdl_density();
+    float d = (float)(gfx_window_sdl_density() * gfx_window_present_scale());   // window points to swapchain pixels
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
         // Esc with the menu open (opened by F1 too) is not a toggle here: it goes to the menu, which closes itself

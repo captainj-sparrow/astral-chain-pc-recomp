@@ -30,6 +30,7 @@
 // gave back most of every contact) and whole 1 / pc.lit.w later.
 // Without LIT the three channels hold the same visibility, and src_tex and amb_tex are stand-ins.
 layout(constant_id = 0) const bool LIT = false;
+layout(constant_id = 1) const bool HIGH = false;
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D z_tex;       // view z with mips 0..max_z_mip (ao_prep.comp)
 layout(binding = 1, rgba16f) uniform writeonly image2D ao_out;
@@ -39,7 +40,7 @@ layout(push_constant) uniform P {
     vec4 win_to_view;   // view.xy = z * (win * .xy + .zw)
     vec4 size;          // width, height, 1 / aspect (view-space height/width of a texel), max_z_mip
     vec4 radius;        // world radius, pixels per unit at view distance 1, largest radius in pixels, fade distance
-    vec4 steps;         // slices, steps per side, thin (vk_ao.c AO_THIN), 0
+    vec4 steps;         // unused, unused, thin (vk_ao.c AO_THIN), 0
     vec4 lit;           // amb_factor, src_tex top level, credit_lo, 1 / (credit_hi - credit_lo)
     vec4 world0, world1, world2;   // .xyz: the rows of the view-to-world rotation
 } pc;
@@ -117,7 +118,7 @@ void main() {
         inv_amb = 1.0 / max(pc.lit.x * textureLod(amb_tex, Nw, 0.0).rgb, vec3(1e-4));
     }
 
-    int slices = int(pc.steps.x), steps = int(pc.steps.y);
+    const int slices = HIGH ? 3 : 2, steps = HIGH ? 5 : 4;
     int max_z_mip = int(pc.size.w);
     float inv_steps = 1.0 / float(steps);
     float thin = pc.steps.z;

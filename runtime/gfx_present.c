@@ -135,6 +135,11 @@ static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
 static int g_sc_hdr;                        // HDR10 (AC_HDR, vk_hdr.c): PQ code values in Rec. 2020
 static VkExtent2D g_sc_ext;
+// The swapchain fitted to the picture (AC_PRESENT_FIT, create_swapchain): g_sc_win the window's size in pixels it was
+// made for, g_pic the picture of the last present (its crop), g_fit_milli the swapchain's width over the window's x 1000.
+static int g_sc_fit, g_fit_bilinear;
+static VkExtent2D g_sc_win, g_pic;
+static volatile int32_t g_fit_milli = 1000;
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR,
                                             // 3 reduced by vk_fsr.c's area average, 4 copied 1:1 with its upscaled
                                             // scene sharpened before the HUD (vk_dlaa.c, vk_fsr_presharp_set)
@@ -297,6 +302,8 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
+static void suboptimal(void);
+
 // Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
 // first; the device release drops it.
 static void flip_locked(void) {
@@ -318,7 +325,8 @@ static void flip_locked(void) {
     vk_lowlat_flip_end(g_flip_lid, pid);
     g_flip_lid = 0;
     vk_device_fault_report(r);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) plat_xchg32(&g_dirty, 1);
+    else if (r == VK_SUBOPTIMAL_KHR) suboptimal();
 }
 
 static void free_capture(void) {
@@ -329,6 +337,46 @@ static void free_capture(void) {
     g_cap_size = 0;
     g_cap_valid = 0;
 }
+
+// AC_PRESENT_FIT (default 1 under MoltenVK on Apple Silicon, vk_caps.moltenvk_apple; 0 elsewhere): a window larger than
+// the game's picture on both axes gets a swapchain of the picture's size in the window's shape, which Core Animation
+// stretches to the window when it composites the layer (MoltenVK sets the CAMetalLayer's drawableSize to the
+// swapchain's extent). On a Retina 5K screen with the game at 3840x2160 the present then copies the picture 1:1, its
+// upscaled scene sharpened before the HUD (vk_dlaa.c, vk_fsr_presharp_set), in place of FSR 1's EASU and RCAS over the
+// window's 5120x2880 and a copy of that size: two compute passes over 14.7 million pixels per frame, on the GPU time
+// the game waits for before it builds its next frame (nvnSyncWait). The menu draws at the swapchain's size; its mouse
+// positions are scaled to it (gfx_window_present_scale).
+static int present_fit(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("PRESENT_FIT", vk_caps.moltenvk_apple ? "1" : "0") == 1;
+        if (on) rt_log("gfx: a window larger than the picture gets a swapchain of the picture's size, scaled by the "
+                       "compositor (AC_PRESENT_FIT)");
+    }
+    return on;
+}
+
+// Keep EASU for large stretches, where its filter improves on the compositor's. With bilinear
+// scaling the compositor can do the same stretch without a window-sized blit (23 MP at 6400x3600).
+// Keep the old limit for small pictures so the runtime settings overlay has room to render.
+#define FIT_MAX 1.5
+static int fit_extent(VkExtent2D win, VkExtent2D pic, int bilinear, VkExtent2D *out) {
+    if (!pic.width || !pic.height || win.width <= pic.width || win.height <= pic.height) return 0;
+    double s = (double)pic.width / win.width, t = (double)pic.height / win.height;
+    if (t > s) s = t;   // the window's shape, the picture filling it on one axis
+    if (s < 1.0 / FIT_MAX && (!bilinear || pic.height < 1080)) return 0;
+    out->width = (uint32_t)(win.width * s + 0.5), out->height = (uint32_t)(win.height * s + 0.5);
+    return 1;
+}
+
+// A SUBOPTIMAL result: the swapchain is made again unless it was fitted on purpose and the window kept its size.
+static void suboptimal(void) {
+    int cw = 0, ch = 0;
+    if (g_sc_fit) wsys_client_size(&cw, &ch);
+    if (!g_sc_fit || (uint32_t)cw != g_sc_win.width || (uint32_t)ch != g_sc_win.height) plat_xchg32(&g_dirty, 1);
+}
+
+double gfx_window_present_scale(void) { return __atomic_load_n(&g_fit_milli, __ATOMIC_RELAXED) / 1000.0; }
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
 static int create_swapchain(void) {
@@ -341,6 +389,11 @@ static int create_swapchain(void) {
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
+    VkExtent2D win = ext, fit;
+    int fitted = present_fit() && fit_extent(win, g_pic, g_fit_bilinear, &fit) && fit.width >= caps.minImageExtent.width &&
+                 fit.height >= caps.minImageExtent.height && fit.width <= caps.maxImageExtent.width &&
+                 fit.height <= caps.maxImageExtent.height;
+    if (fitted) ext = fit;
     uint32_t nf = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, NULL);
     VkSurfaceFormatKHR fmts[64];
@@ -393,14 +446,16 @@ static int create_swapchain(void) {
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
+    g_sc_fit = fitted, g_sc_win = win;
+    __atomic_store_n(&g_fit_milli, (int32_t)(1000.0 * ext.width / win.width + 0.5), __ATOMIC_RELAXED);
     res_wide_window(ext.width, ext.height);
     g_sc_n = MAX_IMAGES;
     vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
     static VkExtent2D logged_ext;
     if (logged_ext.width != ext.width || logged_ext.height != ext.height) {
         logged_ext = ext;
-        rt_log("gfx: swapchain %ux%u (window %dx%d, format %d, %u images)", ext.width, ext.height, cw, ch,
-               (int)sf.format, g_sc_n);
+        rt_log("gfx: swapchain %ux%u (window %dx%d, format %d, %u images)%s", ext.width, ext.height, cw, ch,
+               (int)sf.format, g_sc_n, fitted ? ", fitted to the picture: the compositor scales it" : "");
     }
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
@@ -663,6 +718,18 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     flip_locked();
+    if (present_fit()) {   // the picture's size (its crop) decides the fitted swapchain: a new one makes it again
+        VkExtent2D pic = {(uint32_t)(crop && crop[2] > 0 ? crop[2] : w), (uint32_t)(crop && crop[3] > 0 ? crop[3] : h)}, f;
+        // The scaler can change live without a resize.
+        int bilinear = !strcmp(cfg_value("AC_UPSCALER"), "bilinear");
+        if (pic.width != g_pic.width || pic.height != g_pic.height || bilinear != g_fit_bilinear) {
+            g_fit_bilinear = bilinear;
+            g_pic = pic;
+            int want = g_sc && fit_extent(g_sc_win, pic, bilinear, &f);
+            if (g_sc && (want != g_sc_fit || (want && (f.width != g_sc_ext.width || f.height != g_sc_ext.height))))
+                plat_xchg32(&g_dirty, 1);
+        }
+    }
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
@@ -682,7 +749,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
-    if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    if (r == VK_SUBOPTIMAL_KHR) suboptimal();
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_sc_hdr) vk_hdr_metadata(g_sc, 0);   // a changed peak or white goes to the display
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete

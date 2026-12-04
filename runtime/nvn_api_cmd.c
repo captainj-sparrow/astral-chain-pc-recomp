@@ -1002,11 +1002,31 @@ NVN_API(nvnCommandBufferDrawElementsInstanced) {
                                                     (int)arg_x(c, 5), (int)arg_x(c, 6), (int)arg_x(c, 7), arg_x(c, 4)};
     hw_fix(o, 44);
 }
+// In 1.0.1 the indexed-indirect wrapper (main+0x9d2d80) takes the index address and type from
+// the index resource at [x20+0xf0]. Its constructor (main+0x9ec5f0) stores the NVNbuffer at
+// +0x18 and its address at +0x30. Capture its extent while recording, while the object is live.
+// Other callers supply only a raw GPU address and require the full pool as before.
+static uint64_t indirect_index_bytes(const Cpu *c, uint64_t indices) {
+    if (rt_game_version != 101 || c->x[30] != 0x70009d2e20ull || !c->x[20]) return 0;
+    const uint8_t *resource;
+    memcpy(&resource, (const void *)(uintptr_t)(c->x[20] + 0xf0), sizeof resource);
+    if (!resource) return 0;
+    uint64_t address;
+    memcpy(&address, resource + 0x30, sizeof address);
+    if (address != indices) return 0;
+    const buf_t *buffer;
+    memcpy(&buffer, resource + 0x18, sizeof buffer);
+    if (!buffer || buffer->magic != NVN_BUF_MAGIC || !buffer->pool || buffer->pool->magic != NVN_POOL_MAGIC ||
+        !buffer->pool->mem || (uintptr_t)buffer->pool->mem + buffer->off != indices) return 0;
+    return buffer->size;
+}
 // void nvnCommandBufferDrawElementsIndirect(NVNcommandBuffer *cmd, NVNdrawPrimitive prim, NVNindexType type,
 // NVNbufferAddress indices, NVNbufferAddress indirect): the arguments at indirect are often GPU-written, so the replay
 // draws with vkCmdDrawIndexedIndirect from the pool buffer (nxnative hle_nvn.c, SavageWindRecomp cmdbuf.c)
 NVN_API(nvnCommandBufferDrawElementsIndirect) {
-    *REC(cmd_of(c), OP_DRAW_IDX_IND, p_draw_idx_ind) = (p_draw_idx_ind){(int)arg_x(c, 1), (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)};
+    uint64_t indices = arg_x(c, 3);
+    *REC(cmd_of(c), OP_DRAW_IDX_IND, p_draw_idx_ind) =
+        (p_draw_idx_ind){(int)arg_x(c, 1), (int)arg_x(c, 2), indices, arg_x(c, 4), indirect_index_bytes(c, indices)};
 }
 // void nvnCommandBufferDispatchCompute(NVNcommandBuffer *cmd, int x, int y, int z): caller = the game's return address
 NVN_API(nvnCommandBufferDispatchCompute) {

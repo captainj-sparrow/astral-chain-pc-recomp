@@ -164,6 +164,11 @@ static void hierarchy(uint32_t w, uint32_t h, Hierarchy *H) {
     uint32_t sp = (w + RC_PROBES_X - 1) / RC_PROBES_X;
     H->spacing = sp > RC_SPACING_MIN ? sp : RC_SPACING_MIN;
     H->first = H->spacing;
+    // Keep ray intervals and total reach fixed while sampling more origins.
+    // Grid dimensions must stay constant for the lifetime of the atlas.
+    static int dense = -1;
+    if (dense < 0) dense = rt_knob("RC_DENSE", "1") == 1;
+    if (dense) H->spacing = (H->spacing + 1) / 2;
     H->aw = H->ah = 0;
     H->start[0] = 0;
     for (int i = 0; i < RC_CASCADES; i++) {

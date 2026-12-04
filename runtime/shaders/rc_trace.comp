@@ -144,13 +144,22 @@ void main() {
                         nearer(C, pos_at(q + ivec2(0, 1), lim, w2v_scale, w2v_bias),
                                pos_at(q - ivec2(0, 1), lim, w2v_scale, w2v_bias)));
         if (dot(Ns, C) > 0.0) Ns = -Ns;   // towards the camera
-        if (dot(Ns, H) >= 0.0) continue;
+        // Fade grazing emitters instead of switching a whole angular sector
+        // on as a moving silhouette crosses the tangent plane.
+        float facing = -dot(Ns, H);
+        if (facing <= 0.0) continue;
+        float cosine = facing * inversesqrt(max(dot(Ns, Ns) * h2, 1e-30));
         vec3 L = textureLod(src_tex, s * inv_size, lod).rgb;
         if (pc.par.w > 0.0) {   // only what the sample gives beyond the sky it hides
             vec3 Hw = vec3(dot(pc.world0.xyz, H), dot(pc.world1.xyz, H), dot(w2, H));
-            L = max(L - pc.par.w * textureLod(amb_tex, Hw, 0.0).rgb, vec3(0.0));
+            vec3 sky = pc.par.w * textureLod(amb_tex, Hw, 0.0).rgb;
+            L = max(L - sky, vec3(0.0));
+            // Compress bright sources before merging cascades. One gain for
+            // all channels preserves hue and scales with scene illumination.
+            float limit = 4.0 * max(dot(sky, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+            L *= limit / (limit + max(L.r, max(L.g, L.b)));
         }
-        L *= clamp(2.0 + h2 * neg_two_inv_reach2, 0.0, 1.0);
+        L *= smoothstep(0.0, 0.35, cosine) * clamp(2.0 + h2 * neg_two_inv_reach2, 0.0, 1.0);
         for (int k = 0; k < K; k++) S[k] += L * (float(bitCount(nw & (0xffu << uint(8 * k)))) * (1.0 / float(PER)));
     }
     float c[K];

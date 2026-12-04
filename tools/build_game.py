@@ -61,7 +61,7 @@ before calling build_game.py and passes --skip-ui-catalogs to its internal build
 Profile-guided optimisation and ThinLTO, generated code only (the runtime keeps its flags). --pgo-generate DIR builds
 a game that writes a .profraw into DIR when it exits (plat_exit calls the profile runtime's writer: _exit,
 ExitProcess and TerminateProcess skip the atexit one); tools/pgo_profile.py merges them into tools/data/pgo/<version>.proftext.xz. --pgo-use PROFILE compiles
-with a profile, --lto thin compiles to bitcode and lets lld optimise across the chunks and do the codegen, with
+with a profile, --lto thin compiles to bitcode and lets the linker optimise across the chunks and do the codegen, with
 --lto-jobs threads and a cache in <out>/thinlto-cache. --release-opt is both, with the version's profile when there
 is one: what the installer builds, on Linux and on Windows (llvm-mingw). The profile's hash is a compile flag
 (-DAC_PGO_PROFILE), so a new profile recompiles every chunk even when its file keeps an old mtime, as a release
@@ -97,6 +97,7 @@ from build_shaders import stale as stale_shaders
 from check_content import GENERATED_MARKER
 
 WIN = os.name == 'nt'
+MAC = sys.platform == 'darwin'   # Apple Silicon only (docs/macos.md)
 if not WIN:
     import resource
 ROOT = Path(__file__).resolve().parent.parent
@@ -139,6 +140,14 @@ def set_cpu(cpu):
     GEN_FLAGS[GEN_FLAGS.index('-march=x86-64-v3')] = march
     RT_FLAGS[RT_FLAGS.index('-march=x86-64-v3')] = march
     RT_FLAGS.append(f'-DRT_CPU_LEVEL={3 if cpu == "v3" else 2}')
+# Homebrew's prefix: SDL3, Vulkan (the loader and MoltenVK), Opus, libvpx and zstd on macOS (docs/macos.md).
+BREW = Path(os.environ.get('HOMEBREW_PREFIX', '/opt/homebrew'))
+if MAC:
+    # Every Apple Silicon Mac has the M1's instruction set. macOS 14.4: os_sync_wait_on_address (platform/macos.c).
+    for flags in (GEN_FLAGS, RT_FLAGS):
+        flags[flags.index('-march=x86-64-v3')] = '-mcpu=apple-m1'
+        flags.append('-mmacosx-version-min=14.4')
+    RT_FLAGS.append(f'-I{BREW / "include"}')
 if WIN:
     # _WIN32_WINNT: Windows 10, the port's minimum. MSYS2's headers default to it, llvm-mingw's (the release toolchain)
     # to Windows 7, which hides the per-monitor DPI functions gfx_window_win.c and dpi_probe_win.c call.
@@ -147,6 +156,15 @@ if WIN:
     LINK_FLAGS = ['-fuse-ld=lld', '-Wl,--stack,16777216', '-Xlinker', '"--Map=$builddir/totk.map"']   # the map feeds tools/prof_report.py
     LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lvulkan-1', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lole32', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # ole32: WASAPI (audio_out_win.c); Vulkan back end; libvpx static (movies); libzstd static (resolution.c)
     VMA_INCLUDE = UCRT.parent / 'include' / 'vma'   # vk_mem_alloc.h; MSYS2 package vulkan-memory-allocator
+elif MAC:
+    # ld64: arm64 executables are position-independent, so the function tables get their pointers from chained fixups
+    # at load. The main thread gets the 16 MiB stack it has on Windows.
+    LINK_FLAGS = ['-mmacosx-version-min=14.4', '-Wl,-stack_size,0x1000000', "'-Wl,-rpath,@executable_path'",
+                  '"-Wl,-map,$builddir/totk.map"']
+    LINK_LIBS = [f'-L{BREW / "lib"}', '-lvulkan', '-lSDL3', '-lopus', '-lvpx', '-lzstd', '-lc++',
+                 '-framework CoreFoundation', '-framework CoreText', '-framework IOKit',
+                 '-framework Metal', '-framework MetalFX']   # platform/macos_posix.c, vk_metalfx.mm
+    VMA_INCLUDE = BREW / 'include'   # vk_mem_alloc.h when Homebrew has it; else fetched below
 else:
     # -no-pie: the lifted modules' function tables (hundreds of thousands of pointers) need no load-time relocation.
     # $ORIGIN: a libSDL3.so.0 next to totk comes before the system's (the release's portable folder).
@@ -189,7 +207,7 @@ DEFAULT_DEPS = ROOT / 'toolchain' / 'deps-mingw'
 # functions sit on it).
 INSTALL_SIDE = {'romfs.c', 'patches.c', 'ov_zstd.c'}
 LIB_NAME = 'libacrt.a'
-AR = UCRT / 'llvm-ar.exe' if WIN else on_path('llvm-ar')
+AR = UCRT / 'llvm-ar.exe' if WIN else on_path('ar' if MAC else 'llvm-ar')
 WINDRES = UCRT / 'windres.exe'   # runtime/astralchain.rc: the manifest of astralchain.exe
 TOOLCHAIN_BIN = None   # llvm-mingw bin directory, set by main() for --toolchain
 DEPS = None            # the deps directory of an llvm-mingw build
@@ -312,17 +330,20 @@ RUNTIME = ROOT / 'runtime'   # --runtime: a copy of runtime/ lets a task build w
 
 def other_os(name):
     """A runtime file for another OS: Win32 ones (*_win.*, platform/win32.c, totk.rc) off Windows, the SDL window's
-    (*_sdl.*) and platform/linux.c on Windows."""
+    (*_sdl.*) on Windows, platform/linux.c off Linux and platform/macos*.c / *.mm off macOS."""
     stem = name.rsplit('.', 1)[0]
+    darwin = stem in ('macos', 'macos_mem', 'macos_posix') or name.endswith('.mm')
     if WIN:
-        return stem.endswith('_sdl') or name == 'linux.c'
-    return stem.endswith('_win') or name in ('win32.c', 'astralchain.rc')
+        return stem.endswith('_sdl') or name == 'linux.c' or darwin
+    if MAC:
+        return stem.endswith('_win') or name in ('win32.c', 'astralchain.rc', 'linux.c')
+    return stem.endswith('_win') or name in ('win32.c', 'astralchain.rc') or darwin
 
 
 def runtime_sources(skip=()):
-    """Every runtime/*.c, *.cpp, platform/*.c, *.rc, the in-game menu (ui/*.cpp) and Dear ImGui of this OS except the
-    names in skip, so a task adds a file without editing this script."""
-    pats = ('*.c', '*.cpp', 'platform/*.c', '*.rc', 'ui/*.cpp', 'third_party/imgui/*.cpp',
+    """Every runtime/*.c, *.cpp, *.mm, platform/*.c, *.rc, the in-game menu (ui/*.cpp) and Dear ImGui of this OS except
+    the names in skip, so a task adds a file without editing this script."""
+    pats = ('*.c', '*.cpp', '*.mm', 'platform/*.c', '*.rc', 'ui/*.cpp', 'third_party/imgui/*.cpp',
             'third_party/imgui/backends/*.cpp')
     return sorted(p for pat in pats for p in RUNTIME.glob(pat) if p.name not in skip and not other_os(p.name))
 
@@ -409,6 +430,12 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         '  depfile = $out.d',
         '  description = CC $in',
         '',
+        'rule cc_mm',
+        '  command = $cc $rtflags -fobjc-arc -MD -MF $out.d -c $in -o $out',
+        '  deps = gcc',
+        '  depfile = $out.d',
+        '  description = OBJCXX $in',
+        '',
         'rule rc',
         f'  command = {cmd_arg(WINDRES.as_posix())} -I {cmd_path(RUNTIME)} -O coff $in -o $out',
         '  description = RC $in',
@@ -444,6 +471,8 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         if src.suffix == '.rc':   # windres writes no depfile: the files totk.rc embeds are listed by hand
             lines.append(f'build {ninja_path(o)}: rc {ninja_path(src)} | {ninja_path(RUNTIME / "astralchain.manifest")} '
                          f'{ninja_path(RUNTIME / "astralchain.ico")}')
+        elif src.suffix == '.mm':
+            lines.append(f'build {ninja_path(o)}: cc_mm {ninja_path(src)}')
         else:
             lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}')
         rt.append(o)
@@ -694,7 +723,7 @@ def run_measured(cmd, env):
             proc.kill()
             raise
         proc.returncode = os.waitstatus_to_exitcode(status)
-        return proc.returncode, time.monotonic() - t0, usage.ru_maxrss * 1024, 0   # KiB on Linux
+        return proc.returncode, time.monotonic() - t0, usage.ru_maxrss * (1 if MAC else 1024), 0   # bytes on macOS, KiB on Linux
     k32 = ctypes.WinDLL('kernel32', use_last_error=True)
     k32.CreateJobObjectW.restype = wt.HANDLE
     k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
@@ -779,6 +808,32 @@ def elf_sections(path):
     return out, hi - (lo or 0)
 
 
+def macho_sections(path):
+    """{section name: size} of a 64-bit Mach-O file, and the extent its segments span in memory (__PAGEZERO left
+    out)."""
+    import struct
+    with open(path, 'rb') as f:
+        head = f.read(32)
+        ncmds, sizeofcmds = struct.unpack_from('<II', head, 16)
+        cmds = f.read(sizeofcmds)
+    out, lo, hi, at = {}, None, 0, 0
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', cmds, at)
+        if cmd == 0x19:   # LC_SEGMENT_64
+            seg = cmds[at + 8:at + 24].rstrip(b'\0').decode(errors='replace')
+            vmaddr, vmsize = struct.unpack_from('<QQ', cmds, at + 24)
+            nsects = struct.unpack_from('<I', cmds, at + 64)[0]
+            if seg != '__PAGEZERO':
+                lo = vmaddr if lo is None else min(lo, vmaddr)
+                hi = max(hi, vmaddr + vmsize)
+            for i in range(nsects):
+                o = at + 72 + 80 * i
+                name = cmds[o:o + 16].rstrip(b'\0').decode(errors='replace')
+                out[f'{seg},{name}'] = out.get(f'{seg},{name}', 0) + struct.unpack_from('<Q', cmds, o + 40)[0]
+        at += size
+    return out, hi - (lo or 0)
+
+
 def mib(n):
     return f'{n / (1 << 20):,.1f} MiB'
 
@@ -796,7 +851,7 @@ def clang_major():
 def pgo_profile(arg, version, out):
     """The indexed profile -fprofile-use reads, for --pgo-use arg; None for auto without a profile of this version.
     A text profile (.proftext, .proftext.xz: what the repository keeps) becomes out/pgo-<version>.profdata through the
-    llvm-profdata beside clang, redone when the text is newer."""
+    llvm-profdata for the selected compiler, redone when the text is newer."""
     if arg == 'auto':
         found = [p for p in (PGO_DIR / f'{version}.profdata', PGO_DIR / f'{version}.proftext.xz') if p.is_file()]
         if not found:
@@ -812,9 +867,16 @@ def pgo_profile(arg, version, out):
     if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime:
         return dst
     suffix = '.exe' if WIN else ''
-    tool = next((p for p in (CLANG.parent / f'llvm-profdata{suffix}', on_path('llvm-profdata')) if p.is_file()), None)
+    tool = None
+    if MAC and CLANG == Path('/usr/bin/clang'):
+        # The system clang is an Xcode shim, and the matching llvm-profdata is in the selected toolchain.
+        result = subprocess.run(['xcrun', '--find', 'llvm-profdata'], capture_output=True, text=True)
+        if result.returncode == 0:
+            tool = Path(result.stdout.strip())
     if not tool:
-        sys.exit(f'{src} is a text profile and no llvm-profdata was found beside {CLANG} or on PATH to convert it')
+        tool = next((p for p in (CLANG.parent / f'llvm-profdata{suffix}', on_path('llvm-profdata')) if p.is_file()), None)
+    if not tool:
+        sys.exit(f'{src} is a text profile and no llvm-profdata was found for {CLANG} to convert it')
     text = out / f'pgo-{version}.proftext'
     out.mkdir(parents=True, exist_ok=True)
     text.write_bytes(lzma.decompress(src.read_bytes()) if src.suffix == '.xz' else src.read_bytes())
@@ -889,15 +951,16 @@ def main():
                     help='with --pgo-generate: atomic counters (exact on many threads, slower)')
     ap.add_argument('--pgo-use', metavar='PROFILE',
                     help='optimise the generated code with this profile: an indexed .profdata (llvm-profdata merge), '
-                         'a .proftext or .proftext.xz (converted with the llvm-profdata beside clang), or auto: '
+                         'a .proftext or .proftext.xz (converted with llvm-profdata), or auto: '
                          f'{PGO_DIR.relative_to(ROOT).as_posix()}/<version>.profdata or .proftext.xz, none if '
                          'neither exists')
-    ap.add_argument('--lto', choices=('thin',), help='ThinLTO across the generated chunks (lld does the codegen)')
+    ap.add_argument('--lto', choices=('thin',), help='ThinLTO across the generated chunks')
     ap.add_argument('--lto-jobs', type=int, help='ThinLTO backend threads at link (default: the compile jobs)')
     ap.add_argument('--release-opt', action='store_true',
                     help='what the installer builds with: --lto thin --pgo-use auto')
     args = ap.parse_args()
-    set_cpu(args.cpu)
+    if not MAC:   # x86-64 levels; every Apple Silicon Mac has the M1's instruction set
+        set_cpu(args.cpu)
     if args.release_opt:
         args.lto = args.lto or 'thin'
         args.pgo_use = args.pgo_use or 'auto'
@@ -992,10 +1055,17 @@ def main():
         GEN_DEPS.append(profile)
         print(f'build_game: profile-guided: {below_root(profile)}')
     if args.lto:
-        # The backend's optimisation level and threads go to lld; its cache keeps relinks after a small change short
+        # Keep the backend cache between links. ld64 and lld use different flags for the same settings.
         GEN_FLAGS.append(f'-flto={args.lto}')
-        LINK_FLAGS.extend([f'-flto={args.lto}', '-O2', f'-Wl,--thinlto-jobs={args.lto_jobs or jobs}',
-                           '-Xlinker', f'"--thinlto-cache-dir={(out / "thinlto-cache").as_posix()}"'])
+        LINK_FLAGS.extend([f'-flto={args.lto}', '-O2'])
+        lto_jobs = args.lto_jobs or jobs
+        cache = out / 'thinlto-cache'
+        if MAC:
+            LINK_FLAGS.extend([f'-Wl,-mllvm,-threads={lto_jobs}', '-Xlinker', '-cache_path_lto',
+                               '-Xlinker', cmd_arg(cache.as_posix())])
+        else:
+            LINK_FLAGS.extend([f'-Wl,--thinlto-jobs={lto_jobs}', '-Xlinker',
+                               f'"--thinlto-cache-dir={cache.as_posix()}"'])
     missing = [n for n in names if n not in hashes]
     if missing:
         sys.exit(f'{expected}: no exefs_sha256 for {missing}')
@@ -1092,7 +1162,7 @@ def main():
     # 36 MB); a release has the three files in bin/, the library built against its sysroot, and the installer copies
     # them. Without the DLLs or the library the game says which file is missing and runs FSR 3.
     fsr4_names = ('amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll')
-    if not WIN and not DEPS and not args.sysroot:
+    if not WIN and not MAC and not DEPS and not args.sysroot:
         import ffx_vk_linux
         import fsr4_sdk
         if ffx_vk_linux.build(exe.parent, quiet=True) and not all((fsr4_sdk.DEST / n).is_file() for n in fsr4_names):
@@ -1105,10 +1175,11 @@ def main():
         fsr4 = MAIN_ROOT / 'toolchain' / 'fsr4' / name
         if fsr4.is_file():
             shutil.copy2(fsr4, exe.parent / name)
-    sections, image = pe_sections(exe) if WIN else elf_sections(exe)
+    sections, image = pe_sections(exe) if WIN else macho_sections(exe) if MAC else elf_sections(exe)
     print(f'{below_root(exe)}: file {mib(exe.stat().st_size)}, '
-          f'image {mib(image)}; ' + ', '.join(f'{k} {mib(v)}' for k, v in sections.items() if k.startswith('.') and v))
-    if image > 3 * GiB // 2:
+          f'image {mib(image)}; ' + ', '.join(f'{k} {mib(v)}' for k, v in sections.items()
+                                              if k.startswith('.' if not MAC else '__') and v))
+    if image > 3 * GiB // 2 and not MAC:   # arm64's ADRP reaches 4 GiB and ld64 adds branch islands
         print('build_game: warning: image over 1.5 GiB; RIP-relative code reaches only 2 GiB', file=sys.stderr)
 
 

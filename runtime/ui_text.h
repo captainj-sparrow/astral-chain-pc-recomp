@@ -62,6 +62,7 @@ typedef enum {
     UI_MENU_SHADOW_SCALE, UI_MENU_SHADOW_SCALE_DESC,
     // ambient occlusion (vk_ao.c); GI is its top level, which adds the bounced light (vk_rc.c)
     UI_MENU_AO, UI_MENU_AO_DESC, UI_MENU_AO_OFF, UI_MENU_AO_LOW, UI_MENU_AO_HIGH, UI_MENU_AO_GI,
+    UI_MENU_AO_RESOLUTION, UI_MENU_AO_RESOLUTION_DESC,
     // the upscaler (vk_dlaa.c), its mode (resolution.c) and the game's anti-aliasing for when none runs
     UI_MENU_UPSCALING, UI_MENU_UPSCALING_DESC, UI_MENU_UPSCALING_DESC_OTHER, UI_MENU_UPSCALING_OFF, UI_MENU_UPSCALING_AUTO,
     UI_MENU_UPSCALING_UNAVAILABLE,
@@ -89,6 +90,7 @@ typedef enum {
     UI_MENU_GAME_LANG, UI_MENU_GAME_LANG_DESC, UI_MENU_GAME_LANG_AUTO,
     UI_MENU_OPERATION_MODE, UI_MENU_OPERATION_MODE_DESC, UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD,
     UI_MENU_ASSUME_FOCUS, UI_MENU_ASSUME_FOCUS_DESC,
+    UI_MENU_LEGATUS_REDUCED, UI_MENU_LEGATUS_REDUCED_DESC,
     UI_MENU_HUD, UI_MENU_HUD_DESC,   // the hud setting (resolution.c res_hud_tick)
 
     // Mods: the player's mods folder (mods.c)

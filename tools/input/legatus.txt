@@ -1,0 +1,13 @@
+# Load slot A as in load_save.txt. Tested in File 03, Maison Forest Search.
+# Compare world seconds 40–46 (street) and 49–58 (Legatus map) with AC_TRACE=perf.
+# Use a save that resumes in gameplay without another prompt.
+@2100 PLUS 35
+@10000 ZL 400
+@10000 ZR 400
+@14000 A 200
+@21500 A 200
+@24000 A 200
+@27000 LEFT 150
+@28000 A 200
+@38000 RSTICK 32767 0 750
+@46000 MINUS 150

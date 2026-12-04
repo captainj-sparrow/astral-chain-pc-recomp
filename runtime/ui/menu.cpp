@@ -544,12 +544,12 @@ static void row_window_size(void) {
 
 // AC_OUTPUT_RES (resolution.c res_pick): the size the game renders itself, as in the TotK Recomp's menu: Automatic (the
 // screen's size, up to 1920x1080 without an upscaler and 3840x2160 with one: resolution.c res_size), then its 16:9
-// sizes up to 3840x2160, the most the process heap leaves room for, 1280x720 for weak GPUs (resolution.c res_size takes
+// sizes up to 5120x2880, 1280x720 for weak GPUs (resolution.c res_size takes
 // 16:9 sizes of 32n x 18n only; the Steam Deck profile's default is 1280x720). Another size from the ini shows as it is.
 // Read at start; the row says "after restart" while the stored value differs from the size this run renders, and for
 // Automatic which size it took and, when the settings changed it, which it will take at the next start.
 static void row_output_res(void) {
-    static const char *const vals[] = {"auto", "1280x720", "1600x900", "1920x1080", "2560x1440", "3200x1800", "3840x2160"};
+    static const char *const vals[] = {"auto", "1280x720", "1600x900", "1920x1080", "2560x1440", "3200x1800", "3840x2160", "5120x2880"};
     enum { N = sizeof vals / sizeof *vals };
     char shown[N][32];
     const char *names[N];
@@ -601,6 +601,11 @@ static void rows_upscaling(void) {
     const char *names[] = {menu_text(UI_MENU_UPSCALING_OFF), menu_text(UI_MENU_UPSCALING_AUTO), "NVIDIA DLSS",
                            "Intel XeSS", "AMD FSR 3", "AMD FSR 4"};
     const UiTextId desc = UI_MENU_UPSCALING_DESC;
+#elif defined(__APPLE__)
+    static const char *const vals[] = {"off", "auto", "metalfx", "fsr3"};
+    const char *names[] = {menu_text(UI_MENU_UPSCALING_OFF), menu_text(UI_MENU_UPSCALING_AUTO), "Apple MetalFX",
+                           "AMD FSR 3"};
+    const UiTextId desc = UI_MENU_UPSCALING_DESC_OTHER;
 #else   // DLSS through the driver's libnvidia-ngx.so.1 (vk_dlaa.c); XeSS is Windows only
     static const char *const vals[] = {"off", "auto", "dlss", "fsr3", "fsr4"};
     const char *names[] = {menu_text(UI_MENU_UPSCALING_OFF), menu_text(UI_MENU_UPSCALING_AUTO), "NVIDIA DLSS",
@@ -610,7 +615,11 @@ static void rows_upscaling(void) {
     enum { N = sizeof vals / sizeof *vals };
     const char *up = cfg_upscaling(), *runs = vk_dlaa_upscaler_name();
     // FSR 4, the last entry, only on a GPU it can run on (vk_fsr4.c), or while it is the setting (to say it cannot)
+#ifdef __APPLE__
+    const int n = N;
+#else
     const int n = vk_fsr4_offered() || !strcmp(up, "fsr4") ? N : N - 1;
+#endif
     int cur = -1;
     for (int i = 0; i < n; i++)
         if (!strcmp(up, vals[i])) cur = i;
@@ -635,13 +644,14 @@ static void rows_upscaling(void) {
     }
     opt_choice_list("AC_UPSCALING", UI_MENU_UPSCALING, vals, names, n, desc, cur, note);
     {
-        static const char *const qv[] = {"native", "quality", "balanced", "performance", "ultra_performance"};
-        const char *qn[] = {menu_text(UI_MENU_UPSCALING_NATIVE), menu_text(UI_MENU_DLSS_QUALITY),
+        static const char *const qv[] = {"native", "75", "quality", "balanced", "performance", "ultra_performance"};
+        const char *qn[] = {menu_text(UI_MENU_UPSCALING_NATIVE), "75%", menu_text(UI_MENU_DLSS_QUALITY),
                             menu_text(UI_MENU_DLSS_BALANCED), menu_text(UI_MENU_DLSS_PERFORMANCE),
                             menu_text(UI_MENU_UPSCALING_ULTRA)};
         const char *q = cfg_upscaling_quality();
+        const int count = sizeof qv / sizeof *qv;
         int qcur = -1;
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < count; i++)
             if (!strcmp(q, qv[i])) qcur = i;
         static char note_q[48];
         unsigned sz[2];
@@ -649,7 +659,7 @@ static void rows_upscaling(void) {
         snprintf(note_q, sizeof note_q, "%u × %u", sz[0], sz[1]);   // U+00D7, the multiplication sign
         bool off = !strcmp(up, "off") && !res_scene_reduced();
         if (off) opt_disable_next(UI_MENU_UPSCALING_MODE_OFF);
-        opt_choice_list("AC_UPSCALING_QUALITY", UI_MENU_UPSCALING_QUALITY, qv, qn, 5, UI_MENU_UPSCALING_QUALITY_DESC, qcur,
+        opt_choice_list("AC_UPSCALING_QUALITY", UI_MENU_UPSCALING_QUALITY, qv, qn, count, UI_MENU_UPSCALING_QUALITY_DESC, qcur,
                         off ? nullptr : note_q);
     }
     {
@@ -865,6 +875,11 @@ static void tab_screen(float scale) {
     // off, low, high, gi: the names in the order of cfg.c's values for AO
     static const UiTextId ao[] = {UI_MENU_AO_OFF, UI_MENU_AO_LOW, UI_MENU_AO_HIGH, UI_MENU_AO_GI};
     opt_choice("AC_AO", UI_MENU_AO, ao, 4, UI_MENU_AO_DESC);
+    if (strcmp(cfg_value("AC_AO"), "off")) {
+        static const char *const values[] = {"half", "third"};
+        static const char *const sizes[] = {"1/2", "1/3"};
+        opt_choice_list("AC_AO_RESOLUTION", UI_MENU_AO_RESOLUTION, values, sizes, 2, UI_MENU_AO_RESOLUTION_DESC);
+    }
     rows_color();
     opt_group(UI_MENU_HDR_GROUP);
     opt_toggle("AC_HDR", UI_MENU_HDR, UI_MENU_HDR_DESC);
@@ -885,6 +900,7 @@ static void tab_game(float scale) {
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("AC_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
     opt_toggle("AC_ASSUME_FOCUS", UI_MENU_ASSUME_FOCUS, UI_MENU_ASSUME_FOCUS_DESC);
+    opt_toggle("AC_LEGATUS_REDUCED_EFFECTS", UI_MENU_LEGATUS_REDUCED, UI_MENU_LEGATUS_REDUCED_DESC);
     opt_toggle("AC_HUD", UI_MENU_HUD, UI_MENU_HUD_DESC);
     opt_end();
 }

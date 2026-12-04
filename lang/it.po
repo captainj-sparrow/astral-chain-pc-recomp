@@ -468,6 +468,14 @@ msgctxt "UI_MENU_AO_GI"
 msgid "High + bounce light (demanding)"
 msgstr "Alta + illuminazione indiretta (impegnativa)"
 
+msgctxt "UI_MENU_AO_RESOLUTION"
+msgid "Ambient lighting resolution"
+msgstr "Risoluzione della luce ambientale"
+
+msgctxt "UI_MENU_AO_RESOLUTION_DESC"
+msgid "Fraction of scene width and height used for ambient occlusion and bounce light. Lower values save GPU time and soften fine lighting detail."
+msgstr "Frazione della larghezza e dell’altezza della scena usata per l’occlusione ambientale e la luce riflessa. Valori più bassi riducono il tempo di calcolo sulla GPU e attenuano i dettagli fini dell’illuminazione."
+
 msgctxt "UI_MENU_UPSCALING"
 msgid "Upscaler"
 msgstr "Upscaler"
@@ -687,6 +695,14 @@ msgstr "Rimani in esecuzione fuori focus"
 msgctxt "UI_MENU_ASSUME_FOCUS_DESC"
 msgid "On (the default), the game keeps running while you are in another window, and the keyboard stays quiet until the window is in front again. Off, the whole game, sound included, pauses while its window is out of focus, as on the Switch when Home is pressed."
 msgstr "Sì (predefinito), il gioco rimane in esecuzione mentre sei in un'altra finestra, e la tastiera resta muta finché la finestra non torna davanti. No, l'intero gioco, audio incluso, va in pausa mentre la finestra non è attiva, come su Switch quando si preme Home."
+
+msgctxt "UI_MENU_LEGATUS_REDUCED"
+msgid "Reduce Legatus effects"
+msgstr "Riduci effetti del Legatus"
+
+msgctxt "UI_MENU_LEGATUS_REDUCED_DESC"
+msgid "Hide faint background patterns in the Legatus menu to reduce GPU load. The map, icons and text stay visible."
+msgstr "Nasconde i motivi di sfondo del menu Legatus per ridurre il carico sulla GPU. Mappa, icone e testo restano visibili."
 
 msgctxt "UI_MENU_HUD"
 msgid "HUD"
