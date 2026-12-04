@@ -2463,6 +2463,50 @@ static int skip_shader(const GfxShader *vs, const GfxShader *fs) {
     return 0;
 }
 
+// Five translucent Legatus decorations cover most of the map several times. Three tile
+// a pattern and two tint the same atlas rectangle light and dark. The map and labels use
+// these sprite shaders too. Match the local quad and UV bounds, independent of animation
+// transforms, output size, draw order and texture slot allocation. Unknown layouts draw normally.
+static int legatus_decoration(const VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
+    static unsigned version;
+    static int reduced = -1;
+    unsigned v = cfg_version();
+    if (reduced < 0 || v != version) {
+        reduced = cfg_bool("AC_LEGATUS_REDUCED_EFFECTS");
+        version = v;
+    }
+    if (!reduced || !fs) return 0;
+    uint64_t vertex, fragment;
+    memcpy(&vertex, gfx_shader_input_id(vs), sizeof vertex);
+    memcpy(&fragment, gfx_shader_input_id(fs), sizeof fragment);
+    int tiled = vertex == 0x146006b1e1a9d462ull && fragment == 0x4dc53e466748205cull;
+    if (!tiled && !(vertex == 0xda544f1bb929459eull && fragment == 0x42e0f9bb5856e0eeull)) return 0;
+
+    float quad[4][16];
+    uint64_t addr = ex->vbuf[0].address;
+    VkMemSpan span;
+    if (!addr || !vk_mem_resolve(addr, sizeof quad, &span) || !span.pool) return 0;
+    memcpy(quad, (const void *)(uintptr_t)addr, sizeof quad);
+    static const struct { float x, y, u0, v0, u1, v1; } patterns[] = {
+        {515, 300, 0.48046875f, 0, 0.958984375f, 0.3125f},
+        {752, 521, 0.017241f, 0.008621f, 12.982759f, 8.991379f},
+        {779.5f, 422, 0.200833f, 0.796667f, 2.799167f, 2.203333f},
+        {863.5f, 552.5f, 0.621667f, 0.658333f, 6.378333f, 4.341667f},
+    };
+    for (int i = tiled ? 1 : 0; i < (tiled ? 4 : 1); i++) {
+        int j;
+        for (j = 0; j < 4; j++) {
+            float x = j & 1 ? patterns[i].x : -patterns[i].x;
+            float y = j & 2 ? patterns[i].y : -patterns[i].y;
+            float du = quad[j][4] - (j & 1 ? patterns[i].u1 : patterns[i].u0);
+            float dv = quad[j][5] - (j & 2 ? patterns[i].v1 : patterns[i].v0);
+            if (quad[j][0] != x || quad[j][1] != y || !(du * du + dv * dv < 1e-8f)) break;
+        }
+        if (j == 4) return 1;
+    }
+    return 0;
+}
+
 // Pass, shaders, pipeline, fixed state and resources for a draw. 0: the draw is skipped.
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (ex->render_disabled) return drop_draw(ex, VK_DROP_DISABLED, "rendering disabled");
@@ -2523,6 +2567,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         if (fs_wait) fs = shader_for(ex, NVN_STAGE_FS, &has_fs, NULL, 1);
     }
     if (!vs || (has_fs && !fs)) return drop_draw(ex, VK_DROP_OTHER, "a shader failed to translate");
+    if (count == 6 && ex->vbuf[0].size == 256 && legatus_decoration(ex, vs, fs)) return 0;
     if (vk_dlaa_skip_draw(ex, fs)) return drop_draw(ex, VK_DROP_OTHER, "SMAA set aside for the temporal AA");   // vk_dlaa.c
     chain_draw(ex, vs, fs);   // may restart the pass behind a barrier: before the feedback state of the pass is read
     uint32_t fbl = feedback_prepare(ex, fs);

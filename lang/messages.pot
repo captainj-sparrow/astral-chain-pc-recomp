@@ -694,6 +694,14 @@ msgctxt "UI_MENU_ASSUME_FOCUS_DESC"
 msgid "On (the default), the game keeps running while you are in another window, and the keyboard stays quiet until the window is in front again. Off, the whole game, sound included, pauses while its window is out of focus, as on the Switch when Home is pressed."
 msgstr ""
 
+msgctxt "UI_MENU_LEGATUS_REDUCED"
+msgid "Reduce Legatus effects"
+msgstr ""
+
+msgctxt "UI_MENU_LEGATUS_REDUCED_DESC"
+msgid "Hide faint background patterns in the Legatus menu to reduce GPU load. The map, icons and text stay visible."
+msgstr ""
+
 msgctxt "UI_MENU_HUD"
 msgid "HUD"
 msgstr ""

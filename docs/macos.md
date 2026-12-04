@@ -501,3 +501,23 @@ frame interval in milliseconds for reporting windows ending in the indicated wor
 
 The map still adds about 2.5 ms of replay GPU work. Replay timestamps exclude presentation.
 The fitted path saves about 1.16 ms of total frame time with the map open on this display.
+
+### Optional Legatus effects
+
+Under **F1 → Game → Reduce Legatus effects**, the renderer omits three tiled patterns and
+two tinted copies of an atlas region. These translucent layers overlap much of the map.
+The default is off. The equivalent setting is `legatus_reduced_effects = 1` under
+`[display]`. The match uses the sprite shader pair, local quad positions and UV bounds.
+Layouts that do not match retain their original effects.
+
+Using the fitted benchmark above, compare the default with
+`--env AC_LEGATUS_REDUCED_EFFECTS=1`. At native 4K the default measured 12.28 ms in the
+street and 14.80 ms in Legatus. Reduced effects measured 12.32 and 14.28 ms respectively.
+The additional replay GPU time fell from 2.51 to 1.96 ms using unrounded measurements.
+Map performance rose from 65.58 to 68.00 FPS with the temporary 90 FPS ceiling.
+
+For a live regression check, run the same script at 60 FPS for 76 seconds with
+`--env 'AC_MENU_TEST_SET=3180:LEGATUS_REDUCED_EFFECTS=1;3900:LEGATUS_REDUCED_EFFECTS=0'`
+and no environment override for reduced effects. Check the map before, during and after
+the change. The faint patterns should disappear and return while labels, objectives,
+icons and the map remain visible. This test does not save the temporary settings.

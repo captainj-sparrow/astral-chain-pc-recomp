@@ -235,6 +235,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_OPERATION_MODE] = "Console mode",
     [UI_MENU_OPERATION_MODE_DESC] = "Whether the game thinks it runs docked or handheld.",
     [UI_MENU_MODE_DOCKED] = "Docked", [UI_MENU_MODE_HANDHELD] = "Handheld",
+    [UI_MENU_LEGATUS_REDUCED] = "Reduce Legatus effects",
+    [UI_MENU_LEGATUS_REDUCED_DESC] = "Hide faint background patterns in the Legatus menu to reduce GPU load. The map, icons and text stay visible.",
     [UI_MENU_HUD] = "HUD",
     [UI_MENU_HUD_DESC] = "Off, the game's HUD is not drawn during play; the menus stay. F12 toggles it.",
     [UI_MENU_ASSUME_FOCUS] = "Keep running out of focus",
