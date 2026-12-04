@@ -137,7 +137,7 @@ static int g_sc_hdr;                        // HDR10 (AC_HDR, vk_hdr.c): PQ code
 static VkExtent2D g_sc_ext;
 // The swapchain fitted to the picture (AC_PRESENT_FIT, create_swapchain): g_sc_win the window's size in pixels it was
 // made for, g_pic the picture of the last present (its crop), g_fit_milli the swapchain's width over the window's x 1000.
-static int g_sc_fit;
+static int g_sc_fit, g_fit_bilinear;
 static VkExtent2D g_sc_win, g_pic;
 static volatile int32_t g_fit_milli = 1000;
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR,
@@ -356,15 +356,15 @@ static int present_fit(void) {
     return on;
 }
 
-// The fitted extent for window win and picture pic; 0 when the window is not larger on both axes, or more than
-// FIT_MAX times the picture: a 1920x1080 picture on a 5K screen keeps EASU, which enlarges it better than the
-// compositor's filter.
+// Keep EASU for large stretches, where its filter improves on the compositor's. With bilinear
+// scaling the compositor can do the same stretch without a window-sized blit (23 MP at 6400x3600).
+// Keep the old limit for small pictures so the runtime settings overlay has room to render.
 #define FIT_MAX 1.5
-static int fit_extent(VkExtent2D win, VkExtent2D pic, VkExtent2D *out) {
+static int fit_extent(VkExtent2D win, VkExtent2D pic, int bilinear, VkExtent2D *out) {
     if (!pic.width || !pic.height || win.width <= pic.width || win.height <= pic.height) return 0;
     double s = (double)pic.width / win.width, t = (double)pic.height / win.height;
     if (t > s) s = t;   // the window's shape, the picture filling it on one axis
-    if (s < 1.0 / FIT_MAX) return 0;
+    if (s < 1.0 / FIT_MAX && (!bilinear || pic.height < 1080)) return 0;
     out->width = (uint32_t)(win.width * s + 0.5), out->height = (uint32_t)(win.height * s + 0.5);
     return 1;
 }
@@ -390,7 +390,7 @@ static int create_swapchain(void) {
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
     VkExtent2D win = ext, fit;
-    int fitted = present_fit() && fit_extent(win, g_pic, &fit) && fit.width >= caps.minImageExtent.width &&
+    int fitted = present_fit() && fit_extent(win, g_pic, g_fit_bilinear, &fit) && fit.width >= caps.minImageExtent.width &&
                  fit.height >= caps.minImageExtent.height && fit.width <= caps.maxImageExtent.width &&
                  fit.height <= caps.maxImageExtent.height;
     if (fitted) ext = fit;
@@ -720,9 +720,12 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     flip_locked();
     if (present_fit()) {   // the picture's size (its crop) decides the fitted swapchain: a new one makes it again
         VkExtent2D pic = {(uint32_t)(crop && crop[2] > 0 ? crop[2] : w), (uint32_t)(crop && crop[3] > 0 ? crop[3] : h)}, f;
-        if (pic.width != g_pic.width || pic.height != g_pic.height) {
+        // The scaler can change live without a resize.
+        int bilinear = !strcmp(cfg_value("AC_UPSCALER"), "bilinear");
+        if (pic.width != g_pic.width || pic.height != g_pic.height || bilinear != g_fit_bilinear) {
+            g_fit_bilinear = bilinear;
             g_pic = pic;
-            int want = g_sc && fit_extent(g_sc_win, pic, &f);
+            int want = g_sc && fit_extent(g_sc_win, pic, bilinear, &f);
             if (g_sc && (want != g_sc_fit || (want && (f.width != g_sc_ext.width || f.height != g_sc_ext.height))))
                 plat_xchg32(&g_dirty, 1);
         }

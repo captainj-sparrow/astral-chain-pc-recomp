@@ -472,3 +472,32 @@ different positions, so the captures support a visual check only.
 A phase-grouped AO gather measured 35.60 fps. Direct Metal resource binding measured 37.10 fps and a
 vertical-only downscale shortcut measured 37.04 fps. All three experiments used the baseline arithmetic
 and the same game settings.
+
+### Presenting a 4K picture in a larger Retina window
+
+With bilinear scaling, MoltenVK on Apple Silicon can hand the final stretch to Core Animation.
+For a 3840×2160 game in a 6400×3600 window this keeps the swapchain at 3840×2160 and avoids
+writing a 23-million-pixel presentation image each frame. The game and its HUD still render at
+4K. The runtime settings overlay also renders at the fitted size. Switching scalers recomputes
+the fit. FSR and pictures below 1080 pixels high retain the previous 1.5× limit.
+Set `AC_PRESENT_FIT=0` to compare with a window-sized swapchain.
+
+The File 03 Maison Forest Search test used slot A, native 4K, SMAA, High AO at half resolution,
+4× shadows, bilinear scaling and a temporary 90 FPS ceiling. Run from the repository root with
+a matching save. Repeat with `AC_PRESENT_FIT=0` and a different tag.
+
+```sh
+python3 tools/run_game.py build/v101 --quiet --seconds 59 --script tools/input/legatus.txt \
+  --tag legatus-fit --env AC_TRACE=perf --env AC_FPS_UNLOCK=90 --env AC_PRESENT_FIT=1
+```
+
+Two runs per mode in opposite order gave these rates. Each rate is 1000 divided by the mean
+frame interval in milliseconds for reporting windows ending in the indicated world-time range.
+
+| Swapchain | Street, 40 to <46 s | Legatus map, 49 to <58 s |
+|---|---:|---:|
+| Window size | 72.56, 72.41 FPS | 60.82, 60.74 FPS |
+| Fitted | 78.29, 78.81 FPS | 65.32, 65.46 FPS |
+
+The map still adds about 2.5 ms of replay GPU work. Replay timestamps exclude presentation.
+The fitted path saves about 1.16 ms of total frame time with the map open on this display.
