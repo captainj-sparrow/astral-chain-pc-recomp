@@ -664,6 +664,31 @@ void rt_fps_sector_str(Cpu *c) {
     if (rt_fps_ticks()) *(uint32_t volatile *)(uintptr_t)(c->x[8] + 0x1508) = (uint32_t)c->x[9];
 }
 
+// Arrow Legion aiming mode ZR hold check (main+0x285964, `cmp w0, #7` before `b.eq 0x2859fc`, in Pl0000::UpdateInput
+// main+0x282870; x0 = GetLegionType(active_legion), x19 = Pl0000). Unlike the other Legions, which only buffer an
+// aiming-mode attack (0x3c = S2060) on a fresh ZR press (w20 != 0 at 0x28596c), Arrow Legion also buffers 0x3c on
+// every frame ZR is held, setting the 10-tick (333 ms) attack input buffer at [x19+0x1450]. While S2060 is already
+// running (action 0xb9 at +0x644, attack category 3 at +0x46A780, attack id 0x3c or 0x44 at +0x46A784) with the same
+// ZR hold still active ([x19+0x12A0] != 0, set on step M0 start and cleared on release), every held frame re-arms
+// +0x1450 = 10. At 30 fps the two unscaled game frames spent stepping M0 -> M1 -> M2 (66.7 ms) push M2's cancel
+// window past those 10 ticks so the spurious buffer expires; above ~50 fps those two frames shrink below 40 ms and
+// M2's cancel window opens while +0x1450 is still nonzero, firing a duplicate arrow after a short ZR tap. Suppress the
+// held-ZR match while that same hold is already driving the current shot; fresh presses (w20 != 0) and holds after
+// releasing ZR ([x19+0x12A0] == 0, e.g. during M2/M4 or before entering 0xb9) still buffer normally.
+uint64_t rt_fps_arrow_hold_cmp(Cpu *c) {
+    uint32_t type = (uint32_t)c->x[0];
+    int match = type == 7u;
+    if (match) {
+        uintptr_t pl = (uintptr_t)c->x[19];
+        uint32_t act = *(uint32_t volatile *)(pl + 0x644);
+        uint32_t cat = *(uint32_t volatile *)(pl + 0x46A780);
+        uint32_t atk = *(uint32_t volatile *)(pl + 0x46A784);
+        uint32_t held = *(uint32_t volatile *)(pl + 0x12A0);
+        if (act == 0xB9u && cat == 3u && (atk == 0x3Cu || atk == 0x44u) && held != 0u) match = 0;
+    }
+    return MKFLAGS(0, match, 1, 0);
+}
+
 // A float countdown of frames (`fmov s1, #-1.0` before `fadd s0, s0, s1`): s1 = minus the game's step, so it counts
 // 30 fps frames of real time.
 void rt_fps_neg_step_s1(Cpu *c) { FP_SETS(1, -rt_fps_step()); }
