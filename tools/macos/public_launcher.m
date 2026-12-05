@@ -62,7 +62,7 @@ int main(void) {
             [panel center];
             [panel makeKeyAndOrderFront:nil];
             NSTask *task = [NSTask new];
-            task.executableURL = [NSURL fileURLWithPath:[kit stringByAppendingPathComponent:@"python/bin/python3.12"]];
+            task.executableURL = [NSURL fileURLWithPath:[kit stringByAppendingPathComponent:@"python/bin/python3.14"]];
             task.arguments = @[@"-E", @"-s", @"-B", [kit stringByAppendingPathComponent:@"setup_local.py"], root, base, update, keys];
             NSPipe *pipe = [NSPipe pipe];
             task.standardOutput = pipe;

@@ -66,22 +66,68 @@ extracts your files, compiles the game and prepares shaders locally. Later launc
 open the installed game. Installation progress and errors are in
 `Astral Chain Local/setup.log` at the selected destination.
 
-The image bundles the setup tools and their dependencies. The local compiler comes
-from Apple's Command Line Tools. This build targets Apple Silicon with macOS 27.2
-or later and uses an ad-hoc signature.
+The image bundles the setup tools, the port's sources and the libraries the game
+links. It contains no game code or data; `tools/make_release_macos.py` refuses to
+finish if `tools/check_content.py` or its own filters find any. The local compiler
+comes from Apple's Command Line Tools. The launcher requires Apple Silicon; its
+minimum macOS version is the highest one any bundled binary declares, recorded in
+the app's Info.plist and in `manifest.json`.
 
-To reproduce the image, run these commands in the packaging checkout. The tools
-root is the developer checkout with the native translator, hactool, Python 3.12
-toolchain, Python packages, VMA and the pinned AMD FidelityFX headers.
+### Building the image
+
+`tools/make_release_macos.py` builds the image from pinned inputs only, the same on
+a developer Mac and on a GitHub Actions runner:
+
+- downloads checked against their SHA-256: python-build-standalone 3.14, the sources
+  of SDL3, Opus, libvpx, zstd, Vulkan-Headers and the Vulkan loader, the MoltenVK
+  release library, ninja, VMA and licence texts;
+- the native libraries compiled for arm64 with a macOS 14.4 deployment target,
+  without Homebrew's libraries (the build stops if one links against them);
+- the Python packages of `tools/requirements-installer.txt` as binary wheels;
+- the translator (`tools/build_xlate.py`), hactool (`tools/build_hactool.py`) and
+  the FSR 3 headers (`tools/ffx_sdk.py`).
+
+The host needs the Xcode Command Line Tools, git, cmake, Microsoft's .NET 10 SDK (dotnet-install.sh; Homebrew's
+source-built .NET links Homebrew's OpenSSL into the translator) and glslc,
+spirv-dis and spirv-val (`brew install cmake shaderc spirv-tools`). Nothing from
+Homebrew goes into the image.
 
 ```sh
-python3 tools/make_launcher_macos.py --tools-root "$TOOLS_ROOT" --out "build/launcher-release/Astral Chain Launcher.app"
-hdiutil create -fs HFS+ -format UDZO -volname "Astral Chain Launcher" -srcfolder build/launcher-release "build/Astral Chain Launcher.dmg"
-hdiutil verify "build/Astral Chain Launcher.dmg"
+python3 tools/make_release_macos.py --out build/release-macos
 ```
 
-Keep the image source directory dedicated to the public launcher. The personal
-app described below contains the owner's extracted game and belongs outside it.
+The release directory gets the app, the disk image, `SHA256SUMS` and
+`manifest.json`, which records the commit, every pin, the tool versions and the
+hash of every file in the kit. Downloads and the native builds are kept in
+`build/macos-release-work` for the next run.
+
+Without `--identity` everything is ad hoc signed, and Gatekeeper asks players to
+approve the app in System Settings. For a public release, sign with a Developer ID
+and notarize:
+
+```sh
+python3 tools/make_release_macos.py --out build/release-macos \
+    --identity "Developer ID Application: Name (TEAMID)"
+NOTARY_PROFILE=astral tools/macos/notarize.sh "build/release-macos/Astral Chain Launcher.dmg"
+```
+
+### Continuous integration
+
+`.github/workflows/macos-launcher.yml` runs the same build on a `macos-15` runner
+for pushes and pull requests that touch the launcher, and on manual runs. That
+`build` job has no secrets. Its artifact, `macos-launcher-adhoc`, holds the ad hoc
+image and the zipped app.
+
+A manual run with **sign** ticked adds a `sign` job in the protected
+`macos-release` environment. It builds nothing and runs nothing from the build. It
+checks that every non-Mach-O file of the app still matches the build's manifest,
+then signs with the Developer ID from a temporary keychain, makes the image and
+notarizes and staples it. The result is the `macos-launcher-notarized` artifact.
+The environment needs the secrets listed at the top of the workflow. Restrict it
+to required reviewers and the release branches in the repository settings.
+
+Keep the release directory dedicated to the public launcher. The personal app
+described below contains the owner's extracted game and belongs outside it.
 
 ## Packaging a personal macOS app
 
