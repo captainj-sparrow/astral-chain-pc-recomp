@@ -53,6 +53,9 @@ Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Installing
 
+Apple Silicon users can build a personal macOS app from their extracted copy of
+the game. Shader preparation and packaging instructions are in the [macOS guide](docs/macos.md#packaging-a-personal-macos-app).
+
 Download `Astral Chain-Setup-<version>-windows.zip` from [Releases](../../releases), unpack it anywhere and start
 `Astral Chain-Setup.exe`. It asks for:
 

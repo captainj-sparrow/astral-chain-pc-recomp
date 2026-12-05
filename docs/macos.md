@@ -3,8 +3,8 @@
 Status: boots. Native Apple Silicon, the existing Vulkan renderer through MoltenVK,
 game version 1.0.1. On 2026-11-28 a 90-second run on an M6 Mac mini reached the
 game's start screen ("ZL + ZR"), rendered correctly: 5,377 frames at a mean of
-58-60 fps, 12 million NVN calls, none unimplemented, no shader failures and no
-validation errors. The new-game sequence plays to the motorway chase (below).
+58-60 fps with the 60 fps patch, 12 million NVN calls, none unimplemented, and
+no reported shader failures. The new-game sequence plays to the motorway chase.
 
 Build and run (Apple clang from the Xcode tools; Homebrew: ninja, sdl3, vulkan-loader,
 molten-vk, opus, libvpx, zstd; the shader translator as below):
@@ -22,12 +22,104 @@ motorway) runs by itself on an empty profile:
     --seconds 90 --tag new-game --shot build/new-game.png
 ```
 
-On 2026-11-28 it reaches the motorway chase, rendered correctly, at 26-29 fps where
-the game asks for 30 there.
+At commit `7aceb91`, a fresh-profile repeat on the M6 with existing shader caches,
+1920×1080 and the local 30 fps setting produced 2,701 presents in 91 seconds of
+wall time. The final screenshot shows the rider on the motorway. The final
+30.1 seconds averaged 30.0 fps with a 29.0 fps 1% low and zero frames over 50 ms.
+The first minute had four frames over 50 ms, with the longest at 161 ms.
+`--shot` disables asynchronous pipeline builds for the capture. Omit it to measure
+the normal rendering path. `--fresh` clears the run's profile while the build's
+`astralchain.ini` and renderer caches still apply.
+
+With normal asynchronous pipeline builds, the same new-game script produced
+these results at 1920×1080. Each run had a separate profile and exclusive use
+of the benchmark runner.
+
+| Frame limit | Measured interval | Mean fps | 1% low | Frames over 100 ms |
+|---|---|---:|---:|---:|
+| 30 fps | Second minute of a 120-second run | 29.9 | 29.2 | 1 |
+| 60 fps | Last 30 seconds of a 90-second run | 59.4 | 57.1 | 1 |
+| 60 fps, populated caches | Last 30 seconds on repeat | 60.0 | 57.1 | 0 |
+
+Use `--quiet --env AC_FPS=60 --env AC_TRACE=perf` with the runner to repeat the
+60 fps measurement. The first 60 fps pass hit a 336 ms frame around game time
+85 s, with 174 ms in pipeline builds. Its trace counted 763 draws skipped while
+pipelines were pending across the run, even though the boot summary printed zero
+skipped draws. The repeat prewarmed 131 pipeline records, recorded zero pending
+pipeline skips and spent 8.5 ms per frame on the GPU in the final interval.
+
+The 120-second run committed `SlotData_0.dat` and `GameData.dat`. A new
+process loaded a copy of that profile using `tools/input/load_save.txt` and
+played the opening cinematic. Resuming an on-foot checkpoint and the 30-minute
+combat session in checkpoint 5 remain unverified.
 
 `tools/build_game.py` fetches VMA and AMD's FidelityFX files from GitHub on first
 use. Where IPv6 to GitHub stalls, Python waits a long time on each address; fetch
 over IPv4 (for example `curl -4`) or resolve IPv4 only for that run.
+
+## Public launcher disk image
+
+Open **Astral Chain Launcher.dmg**, copy **Astral Chain Launcher.app** to Applications,
+and open it. First launch asks for your base NSP or XCI (1.0.0), update NSP (1.0.1),
+console keys file, and a destination with 30 GiB free. The launcher verifies and
+extracts your files, compiles the game and prepares shaders locally. Later launches
+open the installed game. Installation progress and errors are in
+`Astral Chain Local/setup.log` at the selected destination.
+
+The image bundles the setup tools and their dependencies. The local compiler comes
+from Apple's Command Line Tools. This build targets Apple Silicon with macOS 27.2
+or later and uses an ad-hoc signature.
+
+To reproduce the image, run these commands in the packaging checkout. The tools
+root is the developer checkout with the native translator, hactool, Python 3.12
+toolchain, Python packages, VMA and the pinned AMD FidelityFX headers.
+
+```sh
+python3 tools/make_launcher_macos.py --tools-root "$TOOLS_ROOT" --out "build/launcher-release/Astral Chain Launcher.app"
+hdiutil create -fs HFS+ -format UDZO -volname "Astral Chain Launcher" -srcfolder build/launcher-release "build/Astral Chain Launcher.dmg"
+hdiutil verify "build/Astral Chain Launcher.dmg"
+```
+
+Keep the image source directory dedicated to the public launcher. The personal
+app described below contains the owner's extracted game and belongs outside it.
+
+## Packaging a personal macOS app
+
+Start with a verified 1.0.1 extraction, the native shader translator and the
+linked game from the steps above. The packager reads `build/extracted/v101`,
+`build/xlate` and `build/v101`. Close the game so its shader recordings are
+consistent, then run these commands from the repository root.
+
+```sh
+.venv-py314/bin/python tools/prepare_shaders.py build/v101
+.venv/bin/python tools/package_macos.py
+open "build/macos/Astral Chain.app"
+```
+
+Preparation translates a default variant for each unrecorded program and uses
+recorded binding states when available. On the M6 one run took 43 seconds and
+prepared 1,353 variants of 1,348 programs with zero translation failures.
+MoltenVK built 70 compute pipelines. Full graphics pipelines depend on draw
+state. The game warms the combinations in `pipeline-keys.bin` at startup and
+learns more during play. A different GPU, translator or driver can require
+additional work.
+
+The app contains the personal game executable, ExeFS, RomFS, translations,
+shader cache, translator, MoltenVK and its native library dependencies. The
+packager assembles into a temporary directory, ad-hoc signs the result, verifies
+it and moves it to the requested new `.app` path. Use `--out` to keep another
+build. The minimum macOS version in the app's Info.plist comes from its actual
+binaries. The November 2026 build requires Apple Silicon and macOS 27.2.
+
+On first launch the app creates a writable runtime directory under
+`~/Library/Application Support/Astral Chain Recomp/`. Saves live in the
+shared `profile/` directory. Settings, logs and caches live in the
+versioned runtime directory. Moving the app preserves those files. A package
+with a different runtime starts a new settings and cache directory.
+
+Keep the completed app on your own machines. For public distribution,
+share the source and packaging tools so each player builds from their own
+game. The local app has an ad-hoc signature and has not been notarized.
 
 ## Checkpoints
 
@@ -68,13 +160,8 @@ Observed on 2026-11-28: M6 Mac mini, 24 GB RAM, macOS 27.2.1, MoltenVK 1.4.2:
 
 - Device reports Vulkan 1.3.357.
 - All four required extensions are present, including external host memory.
-- All queried required features are present except `geometryShader`.
-- Probe returns 1, as intended for that missing feature.
-
-Do not simply delete the geometry-shader requirement. Audit the translated shaders
-and pipeline uses, then implement a supported path for any stages the game needs.
-The presence of external host memory also does not establish alignment, coherence
-or dirty-tracking correctness on this Mac.
+- The probe exits 0. MoltenVK exposes `VK_KHR_portability_subset`, where the
+  runtime treats `geometryShader` as optional. The M6 reports it absent.
 
 ## CPU and operating-system gaps
 
@@ -120,7 +207,7 @@ The existing C lowering now uses ARM64 FPCR control and NEON table lookups on
 Apple Silicon, retaining the x86 implementation on x86 hosts. The 1.0.1 generator
 emitted all 61,454 discovered functions with no unsupported instructions. All 123
 generated chunks and both dispatch tables compile to Mach-O ARM64 objects at
-`-O1`. This does not yet link a game executable or verify scheduling or gameplay.
+`-O1`. The game runs above exercise the linked executable.
 
 Runtime sources for arm64 macOS (`clang -target arm64-apple-macos14.4`, 2026-11-28):
 all C files compile but `vk_ffxfg.c` and `vk_fsr3.c`, which need the SPIR-V headers
@@ -176,9 +263,8 @@ layout, QueryMemory around the module window, kernel region and alias region, th
 heap, physical memory, a freeze thawed by a write and a hold fetched by a read.
 Observed on the M6, 2026-11-28: every run found a layout, with the stack at
 448-500 GiB and an alias region of 8-16 GiB (44 GiB once, when libmalloc's
-reservation came after the free space), in about 0.3 s; 26 checks pass. Whether
-Astral Chain itself accepts an alias region below 64 GiB is still to be verified
-with the game.
+reservation came after the free space), in about 0.3 s. The memory test passes
+26 checks, and the game reaches the motorway using this layout.
 
 ## Darwin platform backend
 
@@ -200,10 +286,10 @@ macOS 14.4 or newer (`os_sync_wait_on_address`). What differs from Linux:
 - There is no GetWriteWatch or userfaultfd. A committed, clean, read-write host
   page of a watched reservation is kept read-only; its first write faults, copies
   the page into a snapshot slot and opens it. A query with reset arms it again,
-  then compares each 4 KiB page with the snapshot, so it reports exactly the 4 KiB
-  pages whose bytes changed, as Linux and Windows report written pages (the Vulkan
-  back end's mirror sync copies reported pages over GPU results, so a neighbour
-  reported by mistake would not be harmless). Every protection change of a host
+  then compares each 4 KiB page with the snapshot and reports pages whose bytes
+  changed. If the snapshot pool fills or the page cannot be read, the write watch
+  reports the entire host page. This matters for Vulkan mirror synchronization,
+  which can copy a reported neighbour over GPU results. Every protection change of a host
   page takes its lock bit, so a query's re-arm and a fault's disarm cannot
   interleave. A kernel write into an armed page fails instead of faulting, so
   `plat_file_pread` opens its destination first.
@@ -265,13 +351,24 @@ checks), `--probe-fs`, `--probe-ipc`, `--probe-services`, `--probe-dlc`,
 file reads into watched pages seen), `--probe-window` (300
 frames, vsync 60.0 Hz), `--boot`.
 
-Not passing, and why:
+Three additional probes passed with the following setup:
 
-- `--probe-astc`: its BC encode checks need the ASTC-to-BC pipelines, which the
-  runtime builds only for a GPU without native ASTC or short of video memory; the
-  M6 samples ASTC natively.
-- `--probe-shader`, `--probe-vkexec`: need `build/v101/shaders/jobs.json` from
-  `tools/shader_census.py`.
+```sh
+.venv-py314/bin/python tools/shader_census.py --version v101
+(cd build/v101 && ./astralchain --probe-shader && ./astralchain --probe-vkexec)
+(cd build/v101 && AC_ASTC=gpu ./astralchain --probe-astc)
+```
+
+The census found 1,348 shaders. The shader probe translated its 32 samples and
+read all 32 from cache on its second pass. The Vulkan replay probe passed its
+draw, compute, synchronization and readback checks. It skipped the graphics
+pipeline library and mirror-mode subtests on the default M6 configuration.
+A separate `AC_MEMORY=mirror` run passed the mirror readback checks with lazy
+write-back disabled.
+The ASTC probe needs the compute decoder selected to exercise BC1 and BC3.
+Both encoders passed all 28 cases each. Normal gameplay uses native ASTC.
+The Vulkan loader reported that the Khronos validation layer was unavailable
+on this machine, so layer validation remains unverified.
 
 ## MetalFX upscaling (`runtime/vk_metalfx.mm`)
 
