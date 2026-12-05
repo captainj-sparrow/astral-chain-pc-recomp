@@ -87,6 +87,8 @@ SCRIPTS = ('extract', 'build_game', 'hostmem', 'romfs_index', 'build_shaders', '
            'ui_text_catalogs', 'prepare_shaders', 'pack_shader_cache', 'shader_census')
 STDLIB_SKIP = shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store', 'test', 'tests', 'idlelib', 'tkinter',
                                      'turtledemo', 'ensurepip', 'pip', 'pip-*.dist-info', '_tkinter*', 'config-3*')
+# The .NET SDK the translator builds with; a newer SDK on the host (GitHub's runners carry one) is not used
+DOTNET_SDK = '10.0.404'
 MACHO = {bytes.fromhex(m) for m in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca')}
 
 
@@ -238,12 +240,20 @@ def build_deps(work, env):
     stamp.write_text(recipe)
 
 
+def dotnet_dir(work):
+    """A directory whose global.json pins DOTNET_SDK's feature band: dotnet run there uses that SDK or fails."""
+    d = work.root / 'dotnet-sdk'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'global.json').write_text(json.dumps({'sdk': {'version': DOTNET_SDK, 'rollForward': 'latestPatch'}}) + '\n')
+    return d
+
+
 def build_tools(work, env):
     """The shader translator, hactool and the FSR 3 headers, each into work.root (the build scripts skip what is
     current)."""
     xlate = work.root / 'xlate'
     if not (xlate / 'ac_xlate').is_file():
-        run([sys.executable, ROOT / 'tools/build_xlate.py', '--out', xlate], env=env)
+        run([sys.executable, ROOT / 'tools/build_xlate.py', '--out', xlate], env=env, cwd=dotnet_dir(work))
     # A source-built .NET (Homebrew's: nonportable.txt in its NativeAOT pack) links the host's OpenSSL and Brotli.
     foreign = [d.strip() for d in output('otool', '-L', xlate / 'ac_xlate').splitlines()[1:]
                if not d.strip().startswith(('/usr/lib/', '/System/'))]
@@ -433,7 +443,7 @@ def smoke(app):
          app / 'Contents/Resources/setup_local.py'])
 
 
-def tool_versions(env):
+def tool_versions(env, work):
     def first(*cmd):
         try:
             return output(*cmd).splitlines()[0]
@@ -441,7 +451,7 @@ def tool_versions(env):
             return None
     return {'clang': first('clang', '--version'), 'macos': first('sw_vers', '-productVersion'),
             'xcode': first('xcodebuild', '-version'), 'cmake': first('cmake', '--version'),
-            'dotnet': first(shutil.which('dotnet', path=env['PATH']) or 'dotnet', '--version'),
+            'dotnet': first('/bin/sh', '-c', f'cd "{dotnet_dir(work)}" && "{shutil.which("dotnet", path=env["PATH"])}" --version'),
             'glslc': first(shutil.which('glslc', path=env['PATH']) or 'glslc', '--version')}
 
 
@@ -518,7 +528,7 @@ def main():
         'signed': args.identity or 'ad hoc', 'minimum_macos': '.'.join(map(str, minimum)),
         'pins': {k: {'url': v[0], 'sha256': v[1]} for k, v in PINS.items()},
         'python_requirements': (ROOT / 'tools/requirements-installer.txt').read_text().split('\n'),
-        'tools': tool_versions(env), 'kit_id': (app / 'Contents/Resources/kit-id').read_text(), 'files': files,
+        'tools': tool_versions(env, work), 'kit_id': (app / 'Contents/Resources/kit-id').read_text(), 'files': files,
     }
     (staging / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
     (staging / 'SHA256SUMS').write_text(f'{sha256_file(image)}  {image.name}\n')
