@@ -101,30 +101,51 @@ The release directory gets the app, the disk image, `SHA256SUMS` and
 hash of every file in the kit. Downloads and the native builds are kept in
 `build/macos-release-work` for the next run.
 
-Without `--identity` everything is ad hoc signed, and Gatekeeper asks players to
-approve the app in System Settings. For a public release, sign with a Developer ID
-and notarize:
-
-```sh
-python3 tools/make_release_macos.py --out build/release-macos \
-    --identity "Developer ID Application: Name (TEAMID)"
-NOTARY_PROFILE=astral tools/macos/notarize.sh "build/release-macos/Astral Chain Launcher.dmg"
-```
+Without `--identity` everything is ad hoc signed, and macOS blocks the downloaded
+app until the player allows it under System Settings → Privacy & Security. Testers
+can clear the block with
+`xattr -dr com.apple.quarantine "/Applications/Astral Chain Launcher.app"`.
+Public releases are signed with a Developer ID and notarized.
 
 ### Continuous integration
 
 `.github/workflows/macos-launcher.yml` runs the same build on a `macos-15` runner
-for pushes and pull requests that touch the launcher, and on manual runs. That
-`build` job has no secrets. Its artifact, `macos-launcher-adhoc`, holds the ad hoc
-image and the zipped app.
+for pushes and pull requests that touch the launcher, and on manual runs. It uses
+no secrets. Its artifact, `macos-launcher-adhoc`, holds the ad hoc image, the
+zipped app, `SHA256SUMS` and `manifest.json`.
 
-A manual run with **sign** ticked adds a `sign` job in the protected
-`macos-release` environment. It builds nothing and runs nothing from the build. It
-checks that every non-Mach-O file of the app still matches the build's manifest,
-then signs with the Developer ID from a temporary keychain, makes the image and
-notarizes and staples it. The result is the `macos-launcher-notarized` artifact.
-The environment needs the secrets listed at the top of the workflow. Restrict it
-to required reviewers and the release branches in the repository settings.
+### Signing a release
+
+Signing happens on the maintainer's Mac, so the Developer ID certificate and the
+notarization login stay in its keychain. Once, save the notarization login as a
+keychain profile. The app-specific password comes from account.apple.com:
+
+```sh
+xcrun notarytool store-credentials astral --apple-id YOUR_APPLE_ID --team-id TEAMID
+```
+
+For each release, download the artifact of the workflow run for the release commit,
+sign it and notarize it:
+
+```sh
+gh run download RUN_ID --repo OWNER/REPO --name macos-launcher-adhoc --dir ci-build
+ditto -x -k "ci-build/Astral Chain Launcher.app.zip" ci-build
+python3 tools/make_release_macos.py --resign ci-build \
+    --identity "Developer ID Application: Name (TEAMID)" --out build/release-macos
+NOTARY_PROFILE=astral tools/macos/notarize.sh "build/release-macos/Astral Chain Launcher.dmg"
+```
+
+`--resign` builds nothing. It checks that every file of the app other than its
+executables and libraries still matches the build's `manifest.json`, then signs
+everything with the hardened runtime and a timestamp and makes a new disk image.
+`notarize.sh` submits the image to Apple, waits for the verdict, staples the ticket
+to the image and rewrites `SHA256SUMS`. Publish the stapled
+`Astral Chain Launcher.dmg` with its `SHA256SUMS` and `manifest.json`. Players
+then see only the usual one-time question about an app downloaded from the
+Internet.
+
+`make_release_macos.py --identity` also signs a local build directly, without the
+CI artifact.
 
 Keep the release directory dedicated to the public launcher. The personal app
 described below contains the owner's extracted game and belongs outside it.

@@ -5,7 +5,7 @@
 #
 # Credentials, either:
 #   NOTARY_PROFILE                              a notarytool keychain profile (xcrun notarytool store-credentials)
-#   NOTARY_KEY_PATH, NOTARY_KEY_ID, NOTARY_ISSUER   an App Store Connect API key (.p8), as the CI workflow passes it
+#   NOTARY_KEY_PATH, NOTARY_KEY_ID, NOTARY_ISSUER   an App Store Connect API key (.p8)
 # Apple's verdict and log go next to the image (notary-result.json, notary-log.json); SHA256SUMS is rewritten for the
 # stapled image.
 set -euo pipefail
