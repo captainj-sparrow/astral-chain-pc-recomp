@@ -10,7 +10,7 @@ docs/SETUP-INPUTS.md of elripalda/RecompLauncher.
       Astral Chain/         the built game (guilogic.GAME_FOLDER). It is in no release, so an update never unpacks
                             over it, and build-cache/rebuild.txt keeps pointing at {install}, which stays.
 
-    inputs     the base game, the update and the keys (the launcher's shared switch.prod-keys, passed as a path)
+    inputs     the base game, the update and the keys (a prod.keys file the player picks for this game, as a path)
     prepare    python -m installer ... --lang auto --dest "{install}/Astral Chain" --progress-lines, without a window
                (python/python.exe on Windows; the AppImage on Linux, whose AppRun passes "-m ..." to its Python). The
                launcher runs it again after each update with the files the player chose: the update mode of the
@@ -21,9 +21,11 @@ docs/SETUP-INPUTS.md of elripalda/RecompLauncher.
                (tests/installer_test.py ManifestTest keeps the two in step)
     saves      profile/save and profile/account.uid, which the save folder is named after
 
-The launcher reads the prepare step's stdout only, shows the number as the bar and the text under it, and reports a
-failure as the exit code plus the last text. So everything the player must read goes into a progress line, the error
-included: stderr is not shown.
+The launcher shows the number of each progress line as the bar and the text under it. A failure shows as the exit code
+and the last lines the step printed, progress lines left out, so a failed run ends with its error on a line of its own
+as well (the progress line keeps it under the bar). An error about one of the player's files (the base game, the
+update or the keys) is first said as `wrong-input <id> <text>`, with the id of the launcher's input: Easy Setup then
+asks for that file again and keeps the others.
 
 ProgressLines is the `out` of events.Reporter: it takes each JSON event line, folds it through the window's Model
 (guilogic.py) and writes one line with the English text the window would show. The log file is written by the Reporter
@@ -40,6 +42,19 @@ from .guilogic import DONE, RUNNING, SKIPPED, Catalog, Model, describe_event, pa
 WEIGHTS = {'check': 3, 'extract': 35, 'lift': 12, 'compile': 28, 'prepare': 20, 'cleanup': 2}
 OTHER_WEIGHT = 2      # a step this table does not name
 BEFORE_END = 0.99     # the most a run shows before its end event
+INPUTS = ('base', 'update', 'keys')   # the inputs of recomplauncher.json, named as the installer's options
+
+
+def wrong_input(id, params):
+    """The launcher input an error is about (base, update or keys), or None when it is about none of them."""
+    if id.startswith('check.keys_'):
+        return 'keys'   # also keys_wrong, whose input is the file the keys cannot open
+    if params.get('input') in INPUTS:
+        return params['input']
+    for name in ('base', 'update'):
+        if id.startswith(f'check.{name}_'):
+            return name
+    return None
 
 
 def step_phases(catalog):
@@ -127,5 +142,11 @@ class ProgressLines:
         self.best = max(self.best, min(limit, self.fraction()))
         if not self.text:
             return   # the plan, before the first step: nothing to say yet
-        self.stream.write(f'progress {self.best:.3f} {" ".join(self.text.split())}\n')
+        text = " ".join(self.text.split())
+        self.stream.write(f'progress {self.best:.3f} {text}\n')
+        if kind == 'end' and m.result == 'failed':
+            which = wrong_input(m.error[0], m.error[1]) if m.error else None
+            if which:
+                self.stream.write(f'wrong-input {which} {text}\n')
+            self.stream.write(f'{text}\n')
         self.stream.flush()
