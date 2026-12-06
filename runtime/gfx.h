@@ -21,6 +21,7 @@ void gfx_boot_screen(void);                                // one picture of the
 void gfx_vsync_bind(uint64_t system_event);                // nn::vi vsync event; signalled at 60 Hz
 uint64_t gfx_vsync_ticks(void);                            // ticks since start
 uint64_t gfx_vsync_time_ns(uint64_t tick);                 // kern_now_ns() time of a tick (pacing)
+double gfx_window_present_scale(void);                      // swapchain pixels per window pixel (AC_PRESENT_FIT), 1 unfitted
 double gfx_window_refresh_hz(void);                        // refresh rate of the window's monitor; 0 unknown
 const char *gfx_window_present_mode(void);                 // the swapchain's: "fifo", "mailbox", "immediate"; "" before one
 int gfx_window_focused(void);
@@ -62,8 +63,8 @@ const GfxShader *gfx_shader_await(int stage, const uint8_t *control, const uint8
 uint64_t gfx_shader_async_done(void);                      // translations finished by the background worker
 uint32_t gfx_shader_async_pending(void);                   // translations a draw asked for, queued or running; any thread
 void gfx_shader_counts(uint64_t *keys, uint64_t *translated);   // distinct keys in memory, translations done (AC_TRACE=perf)
-// Translator answers for this device (vk_caps.c): shaderFloat64, storage offset rounding, subgroup size per vs/fs/cs.
-void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgroup[3], uint32_t gather_bits);
+// Translator answers for this device: FP64, storage offset alignment, subgroup sizes, gather bias and fragment contraction.
+void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgroup[3], uint32_t gather_bits, int contract_fs);
 const uint8_t *gfx_shader_key(const GfxShader *s);          // the 32-byte cache key (stable while the translator is)
 const uint8_t *gfx_shader_input_id(const GfxShader *s);     // the 32-byte input id (stable across translators)
 // By input id from memory or disk; xlate 1 also translates it from its stored inputs. NULL if absent.

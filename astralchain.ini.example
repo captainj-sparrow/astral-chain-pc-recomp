@@ -43,6 +43,7 @@
 # "powersave", ondemand), lets waiting threads poll up to 1 ms before they sleep so their cores stay awake.
 # 1 = poll whatever the governor, 0 = all of it off (lower CPU use and power; lower and uneven frame rate where the
 # cores then stay at a low frequency). Off by default on the Steam Deck, whose CPU and GPU share one power limit.
+# macOS: auto uses the thread QoS classes and sleeps between bursts of work. Set 1 to also enable wait polling.
 # cpu_boost = auto
 # The game's memset, memmove, memcmp, strlen, strcmp and strncmp run as host code (0 = as the game's own code).
 # host_libc = 1
@@ -114,6 +115,9 @@
 # tex_memo = 1
 # desc_template = 1
 # push_skip = 1
+# Allow multiply-add contraction in translated fragment shaders (restart required). Auto enables it on Apple
+# Silicon with MoltenVK. Set 0 for separate rounding or 1 to enable it explicitly.
+# fragment_contraction = auto
 # Submit GPU work in parts every N draws between passes so the GPU starts earlier (0 to 1000; 0 = off), each part at
 # least split_us microseconds long (0 to 20000).
 # split_draws = 64
@@ -180,6 +184,9 @@
 # 1, the default: the game draws its HUD. 0: the HUD of play (the gauges, the map, the prompts, the markers) is not
 # drawn; the menus stay. F12 switches it in game and saves it here, as does the menu's Game tab.
 # hud = 1
+# Hide five decorative pattern layers in Legatus to reduce overdraw. The Game tab changes this live.
+# 0 keeps the original artwork (default), 1 reduces the effects.
+# legatus_reduced_effects = 0
 # Performance overlay in the top right corner: off, fps, or full (frame rate, mean and longest frame time). F10
 # cycles the modes in game, as does holding L + R and then pressing Minus + Plus on a controller (both stick clicks are
 # left to the game: they trigger Fusion).
@@ -193,10 +200,10 @@
 # gpu_index = 0
 # gpu_name = NVIDIA
 # Game resolution: the size the game draws its picture and interface in, its render targets and effects included, as
-# <width>x<height>: 1920x1080 by default (1280x720 on a Steam Deck), any 16:9 size of 32n x 18n from 1280x720 (for weak GPUs) up to 3840x2160, the
-# most the application pool leaves room for (1600x900, 2560x1440 and 3200x1800 among them); another size keeps
+# <width>x<height>: 1920x1080 by default (1280x720 on a Steam Deck), any 16:9 size of 32n x 18n from 1280x720 up to
+# 5120x2880 (1600x900, 2560x1440 and 3200x1800 among them). Another size keeps
 # 1920x1080, as other shapes and sizes off that grid lose the GPU device. Above 1920x1080's pixel count the game's
-# render-target budget grows with the pixels (310 MiB up to 1920x1080, 545 MiB at 2560x1440, 1100 MiB at 3840x2160) and
+# render-target budget grows with the pixels (310 MiB up to 1920x1080, 545 MiB at 2560x1440, 1101 MiB at 3840x2160, 1879 MiB at 5120x2880) and
 # the application pool with it. It replaces the former ssaa setting, which enlarged the
 # game's 1080p render targets from outside the game; an ssaa = 1440p or 2160p line is read as output_res = 2560x1440 or
 # 3840x2160. auto takes the largest of 1280x720 and 1920x1080 the screen holds (the window, when not fullscreen), and
@@ -267,7 +274,7 @@
 # patch 0010), so the shader cache is rebuilt once after an update. Read at start.
 # pcss = 0
 # Ambient occlusion: off (the default), low, high or gi. The game has none of its own; this darkens creases, corners and
-# the ground under characters and objects, where little of the surrounding light reaches. It is computed at half
+# the ground under characters and objects, where little of the surrounding light reaches. By default it is computed at half
 # resolution from the depth buffer once the game has lit its opaque world, before the transparent surfaces, the bloom
 # and the HUD. high searches more directions than low for more GPU time; how dark it gets is the same in both. gi (the
 # menu's "High + bounce light (demanding)") runs the occlusion as high and adds the light the surfaces on screen send
@@ -276,12 +283,16 @@
 # 1472x828 scene on an Intel Arc 140T, so on a weak graphics card prefer high. Changes while the game runs take effect
 # at once.
 # ao = off
+# Ambient lighting resolution as a fraction of scene width and height. third trades fine shadowing and bounce-light
+# detail for GPU time. Both modes apply the result to the full-resolution scene.
+# ao_resolution = half
 
 # The 3D scene's temporal upscaler, in place of the game's anti-aliasing: off (the default), auto (DLSS where it can
-# run, FSR 3 elsewhere), dlss (NVIDIA DLSS: NVIDIA RTX GPUs, with nvngx_dlss.dll from NVIDIA's DLSS SDK next to
+# run, MetalFX on macOS, FSR 3 elsewhere), dlss (NVIDIA DLSS: NVIDIA RTX GPUs, with nvngx_dlss.dll from NVIDIA's DLSS SDK next to
 # astralchain.exe; on Linux the SDK's libnvidia-ngx-dlss.so.<version> next to astralchain, run through the NVIDIA
 # driver's libnvidia-ngx.so.1), xess (Intel XeSS: most GPUs of the last years, with libxess.dll next to astralchain.exe, which the
-# installer puts there, and the Microsoft Visual C++ runtime), fsr3 (AMD FSR 3: any GPU, built in) or fsr4 (AMD FSR 4,
+# installer puts there, and the Microsoft Visual C++ runtime), metalfx (Apple MetalFX Temporal Scaler: macOS Apple
+# Silicon via MoltenVK VK_EXT_metal_objects), fsr3 (AMD FSR 3: any GPU, built in) or fsr4 (AMD FSR 4,
 # the machine-learning upscaler: AMD Radeon RX 6000 series or newer, and Ryzen processors with RDNA 2 or newer
 # graphics; the installer puts AMD's amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll next to
 # astralchain.exe, on Linux with libffx_vk_linux.so, which runs them there, and the menu offers it on those GPUs only;
@@ -295,7 +306,7 @@
 # xess libxess.dll, fsr4 AMD's library, so choosing one later waits for a restart.
 # upscaling = off
 # The upscaler's mode: native (the 3D scene at the game resolution: DLAA under DLSS, Native AA under XeSS and FSR),
-# quality, balanced, performance or ultra_performance (the scene at about 67, 58, 50 or 33 % of the game resolution, on
+# 75, quality, balanced, performance or ultra_performance (the scene at about 75, 67, 58, 50 or 33 % of the game resolution, on
 # the sizes the game takes, at least 640x360 and in handheld at most 1280x720; the upscaler brings it to the game
 # resolution and texture filtering is sharpened to match: more frames per second). Read at start. When the chosen
 # upscaler cannot run here, the scene keeps the game's size; when it fails during play with a smaller scene, the first

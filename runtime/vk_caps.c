@@ -41,6 +41,7 @@ void vk_caps_driver(VkPhysicalDevice p) {
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
     vkGetPhysicalDeviceProperties2(p, &p2);
     vk_caps.amd = p2.properties.vendorID == 0x1002;
+    vk_caps.moltenvk_apple = drv.driverID == VK_DRIVER_ID_MOLTENVK && p2.properties.vendorID == 0x106b;
     // AMD split RDNA 1 and 2 off into a driver branch of their own; its driverInfo reads
     // "26.10.1 (AMD proprietary shader compiler)" where the RDNA 3 and 4 driver names LLPC.
     vk_caps.amd_sc = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && strstr(drv.driverInfo, "shader compiler");
@@ -120,7 +121,9 @@ void vk_caps_init(VkCtx *c) {
     // BotW and Astral Chain on AMD). The translator biases gather coordinates by the host's sub-texel precision; NVIDIA rounds
     // as Maxwell does. AC_GATHER_BIAS=<bits> forces it (0: off).
     uint32_t gather = env_u32("AC_GATHER_BIAS", c->props.vendorID == 0x10de ? 0 : l->subTexelPrecisionBits);
-    gfx_shader_set_host(vk_caps.float64, vk_caps.sbuf_align, told, gather);
+    const char *contraction = cfg_value("AC_FRAGMENT_CONTRACTION");
+    int contract_fs = !strcmp(contraction, "auto") ? vk_caps.moltenvk_apple : !strcmp(contraction, "1");
+    gfx_shader_set_host(vk_caps.float64, vk_caps.sbuf_align, told, gather, contract_fs);
     if (gather) rt_log("vk caps: gather coordinates biased for %u sub-texel bits (AC_GATHER_BIAS)", gather);
 
     char dv[32];

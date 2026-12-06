@@ -101,9 +101,12 @@ typedef struct { const char *name; GuestFn fn; } RtHostEntry;
 // File-scope declarations; fn must be declared before. The loader binds them by symbol name. The entries of every
 // object file meet in one section per kind, which hostfn.c walks: on PE/COFF ".ovr$m", which the linker sorts between
 // hostfn.c's ".ovr$a" and ".ovr$z" markers; on ELF "ac_ovr", which the linker brackets with __start_ac_ovr and
-// __stop_ac_ovr.
+// __stop_ac_ovr; on Mach-O "__DATA,ac_ovr", which ld64 brackets with section$start$__DATA$ac_ovr and
+// section$end$__DATA$ac_ovr.
 #ifdef _WIN32
 #define RT_HOST_SECTION(kind) section("." #kind "$m")
+#elif defined(__APPLE__)
+#define RT_HOST_SECTION(kind) section("__DATA,ac_" #kind)
 #else
 #define RT_HOST_SECTION(kind) section("ac_" #kind)
 #endif
@@ -327,7 +330,7 @@ void res_wanted(unsigned out[2]);                          // the output size AC
 void res_game_size(unsigned out[2]);                       // the size the game renders in: output_res with the res
                                                            // set, 1888x1062 with res1062, else res_sizes' output
 int res_output_grid(const char *o, unsigned *w, unsigned *h);   // o is a size the 1.0.1 res set takes (16:9, 32n x
-                                                           // 18n, 1280x720..3840x2160): 1 and the size; else 0
+                                                           // 18n, 1280x720..5120x2880): 1 and the size; else 0
 void res_fov_live(void);                                   // AC_FOV to the camera (set fov); on a settings change
 void res_drawdist_live(void);                              // AC_DRAW_DISTANCE to the models' detail rates (set drawdist); at start too
 // Wide pictures (aspect = wide, set wide): the game's present asks for the shape (width / height) of the frame it
@@ -358,6 +361,7 @@ int frame_step_rush(void);                                 // a held cutscene fa
 int frame_test_frozen(void);                               // AC_TEST_FREEZE: the audio output stands still now; any thread
 int frame_step_cutscene(void);                             // 1 while a cutscene holds presents to 30 under the 60 fps
                                                            // patch (frame_rate.c cutscene_rate); any thread
+int frame_step_scene_active(void);                         // cutscene (requires the 60 fps patch) or full-screen movie
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (AC_FPS, live: 60 fps patch on or off)
 uint64_t frame_step_ticks(void);                           // game time since the first present in 60 Hz ticks (input scripts)

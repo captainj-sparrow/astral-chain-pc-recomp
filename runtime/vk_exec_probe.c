@@ -372,11 +372,11 @@ static int ind_draw_texels, ind_dispatches;   // indirect draws' texels compared
 
 // The draw part's stream up to the draw: target cleared, viewport, program, three RGBA32F vertices at 0x80000 of the
 // pool, identity uniforms at 0x90000.
-static uint8_t *draw_prefix(uint8_t *q, prog_t *prog, const pool_t *pool, tex_t *color) {
+static uint8_t *draw_prefix(uint8_t *q, prog_t *prog, const pool_t *pool, tex_t *color, tex_t *depth) {
     q = put(q, OP_BEGIN, NULL, 0);
     p_set_rt rt;
     memset(&rt, 0, sizeof rt);
-    rt.n = 1, rt.color[0] = color;
+    rt.n = 1, rt.color[0] = color, rt.depth = depth;
     q = put(q, OP_SET_RT, &rt, sizeof rt);
     const p_clear_color c0 = {0, 0xf, {0.2f, 0.4f, 0.6f, 1.0f}};
     q = put(q, OP_CLEAR_COLOR, &c0, sizeof c0);
@@ -438,9 +438,10 @@ static int test_draw(const GfxBackend *b, uint8_t *guest, int *n_drawn, int *n_t
     pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0x700000, .size = 0xC0000,
                    .game_mem = guest + 0x700000};
     CHECK(b->pool_init(&pool), "pool_init of a CPU-visible pool for the draw part");
-    static tex_t color;
+    static tex_t color, depth;
     init_tex(&color, &pool, 0, NVN_FORMAT_RGBA8);
-    CHECK(color.L.size <= 0x80000, "draw-part target exceeds its pool slot");
+    init_tex(&depth, &pool, 0x40000, NVN_FORMAT_DEPTH32F);
+    CHECK(color.L.size <= 0x40000 && depth.L.size <= 0x40000, "draw-part targets exceed their pool slots");
     // Vertex data at 0x80000: three vertices of DR_ATTRS RGBA32F attributes, attribute 0 the position. Uniform data at
     // 0x90000: identity matrices back to back, so that a vertex shader multiplying the position by one passes it through.
     float *vtx = (float *)(pool.mem + 0x80000);
@@ -466,7 +467,7 @@ static int test_draw(const GfxBackend *b, uint8_t *guest, int *n_drawn, int *n_t
         prog_t *prog = dr_prog(root, both, 2);
         CHECK(prog, "census code file of %.16s is missing", both[0]->key);
         tries++;
-        uint8_t *q = draw_prefix(stream, prog, &pool, &color);
+        uint8_t *q = draw_prefix(stream, prog, &pool, &color, NULL);
         const p_draw d = {NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0};
         q = put(q, OP_DRAW, &d, sizeof d);
         q = put(q, OP_END, NULL, 0);
@@ -503,7 +504,7 @@ static int test_draw(const GfxBackend *b, uint8_t *guest, int *n_drawn, int *n_t
         const uint32_t want[5] = {pass ? 0u : 3u, 1, 0, 0, 0};
         memcpy(args, want, sizeof want);
         memset(pool.mem + 0xA0200, 0, 20);
-        uint8_t *q = draw_prefix(stream, hit, &pool, &color);
+        uint8_t *q = draw_prefix(stream, hit, &pool, &color, NULL);
         const p_copy_b2b cp = {(uint64_t)(uintptr_t)args, (uint64_t)(uintptr_t)(pool.mem + 0xA0200), 20};
         q = put(q, OP_COPY_B2B, &cp, sizeof cp);
         const p_barrier bar = {0, 0};
@@ -524,6 +525,44 @@ static int test_draw(const GfxBackend *b, uint8_t *guest, int *n_drawn, int *n_t
               pass ? "cleared target" : "direct draw");
         ind_draw_texels += TEX_W * TEX_H;
     }
+
+    // Clear depth before rendering, then verify a draw with both tests disabled preserves it. A second draw
+    // enabling depth writes in the same pass must keep the attachment and change the triangle's depth.
+    for (int with_write = 0; with_write < 2; with_write++) {
+        uint8_t *q = draw_prefix(stream, hit, &pool, &color, &depth);
+        const p_clear_ds clear = {0.625f, 1, 0, 0};
+        const p_barrier bar = {NVN_BARRIER_ORDER_FRAGMENTS_BIT, 0};
+        q = put(q, OP_CLEAR_DS, &clear, sizeof clear);
+        q = put(q, OP_BARRIER, &bar, sizeof bar);
+        p_bind_state state = {.kind = 5};
+        q = put(q, OP_BIND_STATE, &state, sizeof state);
+        const p_draw d = {NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0};
+        q = put(q, OP_DRAW, &d, sizeof d);
+        if (with_write) {
+            const ds_st ds = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_ALWAYS};
+            memcpy(state.bytes, &ds, sizeof ds);
+            q = put(q, OP_BIND_STATE, &state, sizeof state);
+            q = put(q, OP_DRAW, &d, sizeof d);
+        }
+        q = put(q, OP_END, NULL, 0);
+        CHECK(q <= stream + sizeof stream, "depth test op stream overflow");
+        uint64_t handle = (uint64_t)(uintptr_t)stream;
+        uint64_t f = b->submit(&handle, 1);
+        CHECK(b->fence_wait(f, 20000000000ull), "fence_wait of the depth test timed out");
+        const NVNcopyRegion r = {0, 0, 0, TEX_W, TEX_H, 1};
+        static float z[TEX_W * TEX_H];
+        static uint32_t rgba[TEX_W * TEX_H];
+        b->read_texels(&depth, NULL, &r, (uint8_t *)z, TEX_W * 4, TEX_W * TEX_H * 4);
+        b->read_texels(&color, NULL, &r, (uint8_t *)rgba, TEX_W * 4, TEX_W * TEX_H * 4);
+        int changed = 0;
+        for (int i = 0; i < TEX_W * TEX_H; i++) {
+            changed += z[i] != clear.depth;
+            CHECK(rgba[i] == px[i], "colour texel %d changed in the depth attachment test", i);
+        }
+        CHECK(with_write ? changed > 0 && changed < TEX_W * TEX_H : !changed,
+              "the depth attachment test changed %d texels (writes enabled %d)", changed, with_write);
+    }
+    printf("probe-vkexec: unused depth stays intact and a late depth-write bind retains the attachment\n");
 
     // Compute: a few census compute shaders, one dispatch each, resources unbound (zero buffers and stand-in images).
     int dispatched = 0;
@@ -554,6 +593,7 @@ static int test_draw(const GfxBackend *b, uint8_t *guest, int *n_drawn, int *n_t
         dispatched++;
         ind_dispatches++;
     }
+    b->texture_release(&depth);
     b->texture_release(&color);
     b->pool_fini(&pool);
     free(pairs), free(cs), free(e), free(jobs);

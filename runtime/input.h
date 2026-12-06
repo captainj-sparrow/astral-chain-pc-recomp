@@ -6,6 +6,8 @@
 // Down=15) and the stick directions (StickLLeft..Down 16-19, StickRLeft..Down 20-23, derived from the sticks).
 // Sticks are -32767..32767, up is +y. AC_INPUT=none reports no input. Callable from any thread.
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+// With AC_SHADER_SURVEY, update the survey input clock and return 1 when the gameplay interval is complete.
+int input_survey_present(int64_t world_us);
 // The same for host UI (the text entry): never blocked. input_block(1) while a text entry is open: input_poll then
 // reports nothing; input_block(0) when it closes: what is held then stays hidden until it is released (the release
 // gate below).

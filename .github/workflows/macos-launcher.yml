@@ -1,0 +1,72 @@
+# The public macOS launcher (docs/macos.md, "Public launcher disk image"), built from pinned inputs by
+# tools/make_release_macos.py on every push and pull request touching it, and on manual runs. It uses no secrets:
+# the artifact holds the ad hoc signed app (zipped), an ad hoc disk image, SHA256SUMS and manifest.json. Releases are
+# signed and notarized from that artifact on a maintainer's Mac (docs/macos.md, "Signing a release"), so the
+# Developer ID never leaves their keychain.
+name: macOS launcher
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tools/make_release_macos.py
+      - tools/package_macos.py
+      - tools/macos/**
+      - tools/requirements-installer.txt
+      - .github/workflows/macos-launcher.yml
+  push:
+    branches: [main, port/macos-arm64]
+    paths:
+      - tools/make_release_macos.py
+      - tools/package_macos.py
+      - tools/macos/**
+      - tools/requirements-installer.txt
+      - .github/workflows/macos-launcher.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-launcher-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73   # v6.1.0
+        with:
+          dotnet-version: "10.0.404"
+      - name: Shader compiler for the FSR 3 headers
+        run: brew install --quiet shaderc spirv-tools
+      # Downloads only: each is checked against its pinned sha256 when used, so a stale or foreign cache cannot change
+      # the build.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+        with:
+          path: |
+            build/macos-release-work/dl
+            ~/.nuget/packages
+          key: macos-launcher-dl-${{ hashFiles('tools/make_release_macos.py', 'tools/build_xlate.py', 'tools/xlate/**') }}
+          restore-keys: macos-launcher-dl-
+      - name: Build
+        run: python tools/make_release_macos.py --out build/release-macos
+      - name: Pack the app with its symlinks and permissions
+        run: |
+          cd build/release-macos
+          ditto -c -k --keepParent "Astral Chain Launcher.app" "Astral Chain Launcher.app.zip"
+          rm -rf "Astral Chain Launcher.app"
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        with:
+          name: macos-launcher-adhoc
+          path: build/release-macos/
+          if-no-files-found: error
+          retention-days: 14
+

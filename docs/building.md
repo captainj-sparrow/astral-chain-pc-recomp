@@ -444,6 +444,32 @@ Shaders: `.venv-py314\Scripts\python tools\shader_census.py --version <ver> --tr
 to `build\<ver>\shaders\` and runs it through the translator and `spirv-val`; failure groups go to `failures.txt`.
 `tools\xlate_smoke.py` checks the translator alone, without game files.
 
+### Shader survey from chapter checkpoints
+
+Use a freshly built runtime for game version 1.0.1 with the 60 fps patch and a profile whose first slot loads at the PC
+in postgame Neuron HQ. The survey targets the 53 chapter starts in File Select across Files 01–11, plus the File 12 HQ
+save.
+
+```sh
+python tools/shader_survey.py build/v101 --profile build/story-profile --out build/shader-survey
+```
+
+Each visit starts from a scratch copy. The script presses Plus during detected cutscenes and pauses its gameplay clock
+until they end. For 30 seconds after the load, it moves the player and camera, dodges, and alternates Legion commands and
+attacks. Where a chapter starts away from combat, the inputs sample the area and any effects available at that point.
+
+Use `--list` to print the targets, `--target 11.2` to try Laboratory, and `--snapshots` to inspect the selected chapter
+and exploration. Pass `--checkpoint name=build/checkpoint-profile` for a deeper autosave or postgame case in slot A.
+With only `--checkpoint` arguments and no `--profile`, the tool visits just those saves. Resume a survey with
+`--resume` and the same build, profiles, and settings to retry incomplete visits. The default is native 1600×900 with
+frame generation off. Use `--env KEY=VALUE` to capture with other render settings.
+
+`results.json` tracks the achieved gameplay interval, cutscenes detected, and new records per visit, including any
+first-use records from menus and loading. The `cache/` subdirectory retains `shader-answers.bin`,
+`shader-programs.bin`, `pipeline-keys.bin`, and the translated shaders and driver cache. Reuse it for a boot prewarm
+by pointing `AC_SHADER_CACHE` at `cache/shader-cache` and `AC_PIPELINE_CACHE` at `cache/pipeline-cache.bin`.
+Keep game-derived output under the ignored build directory.
+
 ## Reverse engineering (optional)
 
 - Ghidra 12.1.2 with Adubbz's Ghidra-Switch-Loader in `toolchain\ghidra\` (JDK 21) opens the game modules (NSO).

@@ -128,7 +128,9 @@ def main():
         sys.exit('a build directory is required (unless --recordings)')
     t0 = time.monotonic()
     answers_path = Path(a.answers) if a.answers else BUNDLED
-    recorded = read_answers(answers_path)
+    if not a.answers and not answers_path.is_file():
+        answers_path = a.build / 'shader-answers.bin'
+    recorded = read_answers(answers_path) if a.answers or answers_path.is_file() else []
     extracted = ROOT / 'build' / 'extracted' / a.version
     shaders = inventory(a.romfs or extracted / 'romfs')
     if not shaders:

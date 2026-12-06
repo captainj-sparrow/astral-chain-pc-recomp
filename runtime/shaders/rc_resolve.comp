@@ -22,7 +22,6 @@ layout(push_constant) uniform P {
 } pc;
 
 const int K = 4;
-const float G_MAX = 16384.0;   // far above any g measured (the ambient light reaches 770 at most here)
 const float PI = 3.14159265;
 
 vec3 pos_of(vec2 win, float z, vec2 w2v_scale, vec2 w2v_bias) {
@@ -107,6 +106,10 @@ void main() {
     E *= 2.0 / float(dirs);
     vec3 Nw = vec3(dot(pc.world0.xyz, N), dot(pc.world1.xyz, N), dot(pc.world2.xyz, N));
     vec3 amb = max(pc.cas.z * textureLod(amb_tex, Nw, 0.0).rgb, vec3(1e-4));
-    vec3 g = clamp(E / amb, vec3(0.0), vec3(G_MAX));
+    // A weak ambient channel otherwise magnifies tiny changes into saturated
+    // flashes. Bound each probe before it enters history, so a single bright
+    // frame cannot keep the displayed bounce pinned at its cap for many frames.
+    float floorLight = 0.6 * dot(amb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 g = clamp(E / max(amb, vec3(floorLight)), vec3(0.0), vec3(1.0));
     imageStore(g_out, p, vec4(any(isnan(g)) ? vec3(0.0) : g, z));
 }

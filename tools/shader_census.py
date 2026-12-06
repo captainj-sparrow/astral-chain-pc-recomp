@@ -19,7 +19,7 @@ build/<version>/shaders/ only:
 
 The key is sha256(control[:0x880] + code[:length]); the runtime's own code hash (sha256 over stage, the 0x880
 control section, code size, code and c1) is what tools/prepare_shaders.py joins the seed answers on, so
-inventory() returns shaders keyed by it. Needs Python 3.14 (compression.zstd), so run in .venv-py314:
+inventory() returns shaders keyed by it. Uses compression.zstd on Python 3.14 or zstandard on Python 3.12:
 
     .venv-py314\\Scripts\\python tools\\shader_census.py --version v101 --translate
 """
@@ -37,7 +37,10 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-import compression.zstd as zstd
+if sys.version_info >= (3, 14):
+    import compression.zstd as zstd
+else:
+    import zstandard as zstd
 
 ROOT = Path(__file__).resolve().parent.parent
 XLATE = ROOT / 'build' / 'xlate' / ('ac_xlate.exe' if os.name == 'nt' else 'ac_xlate')

@@ -38,8 +38,8 @@
 // without fog), the part is 0.
 // The bounce of the gi level (vk_ao.c, vk_rc.c; with LIT and world0.w > 0, which the other levels never set): g, the
 // light the visible surfaces send this one over the ambient light, from rc_resolve.comp's probes in mean_tex, blended
-// to the texel between the 4 probes around it by distance and by how close their view z is to its own (the nearest in
-// depth when none matches). It is capped, scaled and faded out with distance (the probes are least steady far away),
+// to the texel between 4x4 probes by distance and depth, fading to zero when support is weak (no fallback across a
+// depth edge). It is capped, scaled and faded out with distance (the probes are least steady far away),
 // and the factor becomes 1 + share x (g - (1 - k)): the part the sky gives gets g of the ambient light on top of what
 // the occlusion leaves. It can then exceed 1 (ao_apply.frag lets it, up to 1 + the cap).
 // In: .rgb the visibility per channel, .a view z (0 sky). Out: .rgb the factor on the light, .a view z (0 sky).
@@ -96,19 +96,34 @@ vec3 bounce_at(ivec2 p, float z) {
     ivec2 i0 = ivec2(floor(u));
     vec2 f = u - vec2(i0);
     float inv_tol = -2.0 / ((0.04 * abs(z) + 0.05) * 2.0);
-    float wsum = 0.0, near = 1e30;
-    vec3 sum = vec3(0.0), nearv = vec3(0.0);
-    for (int y = 0; y < 2; y++)
-        for (int x = 0; x < 2; x++) {
-            vec4 g = texelFetch(mean_tex, clamp(i0 + ivec2(x, y), ivec2(0), gs - 1), 0);
+    float wsum = 0.0;
+    vec3 sum = vec3(0.0);
+    // A silhouette can replace one whole probe between frames. Limit its
+    // contribution before averaging and never fall back to an unrelated depth.
+    // The compact kernel vanishes at the footprint boundary. Fade weak matches
+    // toward zero bounce so a lone marginal match cannot light the whole pixel.
+    vec3 second = vec3(0.0);
+    for (int y = -1; y <= 2; ++y)
+        for (int x = -1; x <= 2; ++x) {
+            ivec2 q = i0 + ivec2(x, y);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, gs))) continue;
+            vec4 g = texelFetch(mean_tex, q, 0);
             if (g.a == 0.0 || any(isnan(g)) || any(isinf(g))) continue;
-            float dz = abs(g.a - z);
-            float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y) * clamp(2.0 + dz * inv_tol, 0.0, 1.0);
-            sum += g.rgb * w;
+            vec2 r = vec2(x, y) - f;
+            vec2 k = max(vec2(0.0), 1.0 - 0.25 * r * r);
+            float w = k.x * k.x * k.y * k.y *
+                      smoothstep(0.0, 1.0, 2.0 + abs(g.a - z) * inv_tol);
+            vec3 light = clamp(g.rgb, 0.0, pc.world1.w);
+            sum += light * w;
+            second += light * light * w;
             wsum += w;
-            if (dz < near) near = dz, nearv = g.rgb;
         }
-    return max(wsum > 1e-3 ? sum / wsum : nearv, vec3(0.0));
+    // Suppress isolated channel spikes while preserving consistent coloured
+    // lighting. The second moment grows fastest for a single bright probe.
+    float norm = max(wsum, 0.5);
+    vec3 mean = sum / norm;
+    vec3 variance = max(second / norm - mean * mean, vec3(0.0));
+    return mean * (mean * mean + 0.01) / (mean * mean + 0.01 + 1.5 * variance);
 }
 
 void main() {

@@ -462,6 +462,14 @@ msgctxt "UI_MENU_AO_GI"
 msgid "High + bounce light (demanding)"
 msgstr "高 + 间接光照（高负载）"
 
+msgctxt "UI_MENU_AO_RESOLUTION"
+msgid "Ambient lighting resolution"
+msgstr "环境光照分辨率"
+
+msgctxt "UI_MENU_AO_RESOLUTION_DESC"
+msgid "Fraction of scene width and height used for ambient occlusion and bounce light. Lower values save GPU time and soften fine lighting detail."
+msgstr "计算环境光遮蔽和反弹光时使用的场景宽高比例。降低该值可缩短 GPU 处理时间，但会使细微的光照变化变得柔和。"
+
 msgctxt "UI_MENU_UPSCALING"
 msgid "Upscaler"
 msgstr "超分辨率"
@@ -681,6 +689,14 @@ msgstr "后台保持运行"
 msgctxt "UI_MENU_ASSUME_FOCUS_DESC"
 msgid "On (the default), the game keeps running while you are in another window, and the keyboard stays quiet until the window is in front again. Off, the whole game, sound included, pauses while its window is out of focus, as on the Switch when Home is pressed."
 msgstr "开启（默认）时，切到其他窗口游戏仍会继续运行，但键盘要等窗口回到前台才会响应。关闭时，窗口失去焦点期间整个游戏（包括声音）都会暂停，如同在 Switch 上按 Home 键。"
+
+msgctxt "UI_MENU_LEGATUS_REDUCED"
+msgid "Reduce Legatus effects"
+msgstr "减少 Legatus 特效"
+
+msgctxt "UI_MENU_LEGATUS_REDUCED_DESC"
+msgid "Hide faint background patterns in the Legatus menu to reduce GPU load. The map, icons and text stay visible."
+msgstr "隐藏 Legatus 菜单中的淡色背景纹理，降低 GPU 负载。地图、图标和文字仍会显示。"
 
 msgctxt "UI_MENU_HUD"
 msgid "HUD"

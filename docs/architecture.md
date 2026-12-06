@@ -491,7 +491,7 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   the sniper SDK's SPIRV-Tools rejected `Float8CooperativeMatrixEXT` at the first dispatch, so the release now builds a
   pinned Khronos SPIRV-Tools), when the GPU has them. Astral Chain renders forward: a depth-only prepass
   writes the scene depth (D32F_S8), the opaque draws and the transparents go into an R11G11B10F light target with it (two images,
-  alternating per frame), the bloom chain reads it at half size and down, a composite tonemaps, SMAA anti-aliases and
+  alternating per frame), the bloom chain reads it at half size and down (the renderer clears the 1/16 and 1/32 HDR levels to narrow the glow, unless `AC_COMPACT_BLOOM=0`), a composite tonemaps, SMAA anti-aliases and
   the HUD is drawn over the result. The AA arms on the first light-target pass after a prepass and runs, in place on
   the light target, at the first pass a quarter as wide (the bloom's third level), so the bloom, the composite and the
   HUD read the resolved picture; the game's SMAA edge and weight passes are skipped meanwhile
@@ -697,7 +697,13 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   march of the view z per probe and direction serving every elevation through a 32-sector bitmask in 4 elevation
   bins. `rc_trace.comp` marches and merges each cascade from the top down, counting by default only what a surface
   sends beyond the sky it hides (the ambient cube map along the direction to it), and `rc_resolve.comp` turns cascade
-  0 into g, the bounce over the ambient light along the normal. `ao_blur.comp` brings g to the occlusion's texels,
+  0 into g, the bounce over the ambient light along the normal. To reduce coloured flashes, the trace fades grazing emitters and
+  compresses bright contributions relative to the sky before merging. The resolve floors each ambient channel
+  at 60% of ambient luminance and caps g at 1 before temporal blending. The blur combines a depth-weighted 4×4
+  probe neighbourhood, attenuating channels with high local variance. This can soften small coloured lights.
+  By default the renderer halves probe spacing (rounded up) at unchanged reach, increasing GPU work.
+  `AC_RC_DENSE=0` restores the original spacing.
+  `ao_blur.comp` brings g to the occlusion's texels,
   caps it at 1, fades it out from 25 to 50 view units and makes the factor `1 + share x (g - (1 - k))`, which
   `ao_apply.frag` lets rise above 1; there, a pixel whose four texels all lie on another surface searches the 4x4
   texels around it for its own within the fade distance (with a factor far from 1 that band showed one-texel stairs
