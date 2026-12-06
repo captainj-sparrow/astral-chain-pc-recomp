@@ -17,7 +17,7 @@ cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismat
                amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (AMD FSR SDK, FSR 4), ninja.exe
     recomp/, tools/, data/, installer/, lang/, licenses/, THIRD_PARTY_NOTICES.md, astralchain.ini.example
     dlc/       the DLCs (docs/dlc.md): XML sources and their guide, which the installer copies next to astralchain.exe
-    recomplauncher.json   what RecompLauncher does with the release (installer/progress.py), prepare.version = VERSION
+    recomplauncher.json   what RecompLauncher does with the release (installer/progress.py), as the repository has it
     VERSION    the repository's VERSION plus the commit, 0.1.0+973c626; the installer's release string
     Astral Chain-Setup.exe  installer/launcher/launcher.c built with llvm/ (-mwindows): starts python/pythonw.exe -m installer.gui
 
@@ -602,16 +602,11 @@ def check_bundle(out):
 
 
 def write_manifest(out):
-    """recomplauncher.json with prepare.version set to this release's version (version()). RecompLauncher runs the
-    prepare step again only when the player's files or prepare.version change: an update alone keeps the player's
-    built game, so without a new value every launcher player kept the astralchain.exe of their first setup (the
-    1.17.0 one through the 1.18.0 and 1.18.1 updates) until they pressed Reconfigure. Every release changes the
-    lifted code or the runtime, so every release asks for the step again; the installer then redoes only the steps
-    whose inputs changed (installer/runner.py)."""
-    manifest = json.loads((ROOT / 'recomplauncher.json').read_text(encoding='utf-8'))
-    manifest['prepare']['version'] = version()
-    text = json.dumps(manifest, indent=4, ensure_ascii=False) + '\n'
-    (out / 'recomplauncher.json').write_text(text, encoding='utf-8', newline='\n')
+    """recomplauncher.json as the repository has it. RecompLauncher runs the prepare step again after every new release
+    by itself (its docs/DEVELOPERS.md "Every new release builds again"), so the file carries no version of the release:
+    the prepare.version the releases up to 1.25.1 wrote is no longer part of its format. The installer then redoes only
+    the steps whose inputs changed (installer/runner.py)."""
+    shutil.copy2(ROOT / 'recomplauncher.json', out / 'recomplauncher.json')
 
 
 def check_manifest(out):
@@ -625,9 +620,6 @@ def check_manifest(out):
         shipped = [p for p in programs if (out / p).is_file() or p.endswith('.AppImage') and (out / 'AppRun').is_file()]
         if not shipped:
             sys.exit(f'bundle check: recomplauncher.json {part}.program names no file of the release: {programs}')
-    if manifest['prepare'].get('version') != version():
-        sys.exit(f"bundle check: recomplauncher.json prepare.version is {manifest['prepare'].get('version')!r}, not "
-                 f"{version()!r}: launcher players would keep their old build")
 
 
 def drop_bytecode(out):

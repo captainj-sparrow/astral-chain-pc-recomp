@@ -3,8 +3,6 @@
     "format": 1,
     "name": "Astral Chain Recomp",
     "repo": "captainj-sparrow/astral-chain-pc-recomp",
-    "min": "0.90.0-beta.27",
-    "requires": ["start", "exit_codes", "settings.ini", "settings.choices", "settings.groups"],
     "inputs": [
         {
             "id": "base",
@@ -22,7 +20,7 @@
             "id": "keys",
             "label": "Nintendo Switch prod.keys",
             "role": "key",
-            "shared": "switch.prod-keys"
+            "formats": [{"type": "file", "extensions": ["keys"]}]
         }
     ],
     "prepare": {
@@ -36,8 +34,7 @@
             "--dest", "{install}/Astral Chain",
             "--progress-lines"
         ],
-        "label": "Building the game from your files",
-        "timeout": 7200
+        "label": "Building the game from your files"
     },
     "start": {
         "program": [

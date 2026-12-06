@@ -747,6 +747,8 @@ static uint32_t *gpu_slot(uint64_t page_addr, int create) {
 
 // Page-aligned contiguous writes share a generation. Each 2 MiB region fits in a single
 // generation chunk, so fill consecutive page entries and publish the region maximum once.
+_Static_assert(GEN_CHUNK_SHIFT >= REG_SHIFT, "a generation chunk must contain whole regions");
+_Static_assert(REG_SHIFT >= GEN_PAGE_SHIFT + 6, "a needed-page bitmap word must fit in one region");
 static void stamp_range(uint64_t lo, uint64_t hi, uint32_t g, int gpu) {
     if (hi > RT_ADDRESS_LIMIT) hi = RT_ADDRESS_LIMIT;
     for (uint64_t a = lo; a < hi;) {

@@ -562,13 +562,26 @@ class EventsTest(unittest.TestCase):
 
 
 def progress_lines(text):
-    """[(fraction, text)] of the `progress` lines in text; any other line fails the test that reads them."""
+    """[(fraction, text)] of the `progress` lines in text. A failed run ends with its error said again after them,
+    once as `wrong-input <id> <text>` when it is about one of the player's files and once as a plain line; any other
+    line fails the test that reads them."""
+    lines = text.splitlines()
     rows = []
-    for line in text.splitlines():
+    for i, line in enumerate(lines):
         word, number, rest = line.split(' ', 2)
-        assert word == 'progress', line
+        if word != 'progress':
+            last = rows[-1][1] if rows else None
+            assert line == last and i == len(lines) - 1 or word == 'wrong-input' and rest == last, line
+            continue
         rows.append((float(number), rest))
     return rows
+
+
+def said_after(text):
+    """The lines of a failed run after its last progress line."""
+    lines = text.splitlines()
+    last = max((i for i, line in enumerate(lines) if line.startswith('progress ')), default=-1)
+    return lines[last + 1:]
 
 
 class ProgressLinesTest(unittest.TestCase):
@@ -626,10 +639,43 @@ class ProgressLinesTest(unittest.TestCase):
             rep.emit('end', result='failed', seconds=0.2)
         rows = self.lines(failing)
         self.assertIn('40 GB needed, 3 GB free', rows[-1][1])
-        self.assertIn('D:\\run.log', rows[-1][1])   # the launcher shows no stderr: the log's place is in the line
+        self.assertIn('D:\\run.log', rows[-1][1])   # the line the player reads says where the log is
         self.assertLess(rows[-1][0], 1.0)
 
-    def test_the_cli_prints_only_progress_lines_and_fails_with_exit_code_1(self):
+    def said(self, id, params):
+        """What a run that fails on error id prints after its last progress line."""
+        out = io.StringIO()
+        rep = Reporter(out=ProgressLines(out))
+        rep.emit('start', release='1.0', mode='install', dest='D:\\g', log='D:\\run.log', steps=ALL)
+        rep.emit('plan', run=ALL, skip={})
+        rep.step('check', 'started')
+        rep.error(id, params, step='check')
+        rep.emit('end', result='failed', seconds=0.2)
+        progress_lines(out.getvalue())   # the lines are the ones a launcher reads
+        return said_after(out.getvalue())
+
+    def test_a_failed_run_says_its_error_on_a_plain_line_last(self):
+        # the launcher leaves progress lines out of the failure it shows: the error is said again without the word
+        said = self.said('check.disk_space', {'path': 'D:\\g', 'need_gb': 40, 'free_gb': 3})
+        self.assertEqual(len(said), 1)
+        self.assertIn('40 GB needed, 3 GB free', said[0])
+        self.assertFalse(said[0].startswith(('progress ', 'wrong-input ')))
+
+    def test_an_error_about_a_file_of_the_player_names_its_input(self):
+        for id, params, which in (('check.not_game_file', {'input': 'base'}, 'base'),
+                                  ('check.input_missing', {'input': 'update', 'path': 'D:\\u.nsp'}, 'update'),
+                                  ('check.update_not_nsp', {}, 'update'),
+                                  ('check.base_wrong_version', {'modules': 'main'}, 'base'),
+                                  ('check.keys_wrong', {'input': 'base'}, 'keys'),
+                                  ('check.keys_no_header_key', {}, 'keys'),
+                                  ('check.disk_space', {'path': 'D:\\g', 'need_gb': 40, 'free_gb': 3}, None)):
+            with self.subTest(id=id):
+                said = self.said(id, params)
+                self.assertEqual(len(said), 2 if which else 1, said)
+                if which:
+                    self.assertEqual(said[0], f'wrong-input {which} {said[1]}')
+
+    def test_the_cli_prints_progress_lines_and_fails_with_exit_code_1(self):
         with tempfile.TemporaryDirectory() as d:
             env = dict(os.environ, PYTHONIOENCODING='cp1252')   # the launcher's pipe: the lines stay UTF-8
             r = subprocess.run([sys.executable, '-m', 'installer', '--lang', 'auto', '--dest', str(Path(d) / 'game'),
@@ -639,6 +685,7 @@ class ProgressLinesTest(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stderr.decode(errors='replace'))
             self.assertTrue(rows and rows[-1][1], rows)
             self.assertLess(rows[-1][0], 1.0)
+            self.assertEqual(said_after(r.stdout.decode('utf-8')), [rows[-1][1]])   # the error, said plainly last
 
 
 LIFELINE_PARENT = """
